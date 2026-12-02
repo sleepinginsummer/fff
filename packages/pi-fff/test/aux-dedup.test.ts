@@ -35,6 +35,9 @@ const finderModule = {
 mock.module("@ff-labs/fff-node", () => finderModule);
 mock.module("@ff-labs/fff-bun", () => finderModule);
 
+import { mockFinderProcess } from "./mock-finder-process";
+mockFinderProcess(finderModule);
+
 const { AuxFinderPool } = await import("../src/aux-finders");
 const { FilePickerFactory } = await import("../src/file-picker");
 

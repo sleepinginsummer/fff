@@ -20,7 +20,6 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import type {
-  FileFinderApi,
   GrepCursor,
   GrepMode,
   GrepResult,
@@ -31,6 +30,8 @@ import { Type, type TSchema } from "@sinclair/typebox";
 import { AuxFinderPool, routePathConstraint } from "./aux-finders";
 import { type FffMode, loadConfig, VALID_MODES } from "./config";
 import { FilePickerFactory } from "./file-picker";
+import type { AsyncFinder } from "./finder-process";
+import { randomUUID } from "node:crypto";
 import { isFsRoot, isHomeDir, resolveDbPaths } from "./paths";
 import { buildQuery } from "./query";
 
@@ -89,21 +90,12 @@ function toolNameList(names: ToolNames): string[] {
 // Cursor store — simple bounded Map for pagination cursors
 // ---------------------------------------------------------------------------
 
-const cursorCache = new Map<string, GrepCursor>();
-let cursorCounter = 0;
-
-function storeCursor(cursor: GrepCursor): string {
-  const id = `fff_c${++cursorCounter}`;
-  cursorCache.set(id, cursor);
-  if (cursorCache.size > 200) {
-    const first = cursorCache.keys().next().value;
-    if (first) cursorCache.delete(first);
-  }
-  return id;
-}
-
-function getCursor(id: string): GrepCursor | undefined {
-  return cursorCache.get(id);
+interface ToolGrepCursor {
+  cursor: GrepCursor;
+  finder: AsyncFinder;
+  tool: "grep" | "multi";
+  query?: string;
+  mode?: GrepMode;
 }
 
 // Find pagination uses a page-index cursor: native `fileSearch` takes
@@ -111,27 +103,11 @@ function getCursor(id: string): GrepCursor | undefined {
 // the query+limit that produced it. Stored tokens are opaque IDs to the agent.
 interface FindCursor {
   query: string;
+  finder: AsyncFinder;
   pattern: string;
   pageSize: number;
   nextPageIndex: number;
   auxRoot?: string;
-}
-
-const findCursorCache = new Map<string, FindCursor>();
-let findCursorCounter = 0;
-
-function storeFindCursor(cursor: FindCursor): string {
-  const id = `${++findCursorCounter}`;
-  findCursorCache.set(id, cursor);
-  if (findCursorCache.size > 200) {
-    const first = findCursorCache.keys().next().value;
-    if (first) findCursorCache.delete(first);
-  }
-  return id;
-}
-
-function getFindCursor(id: string): FindCursor | undefined {
-  return findCursorCache.get(id);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,13 +279,44 @@ function createFffMentionProvider(
 // ---------------------------------------------------------------------------
 
 export default function fffExtension(pi: ExtensionAPI) {
-  let mainFinder: FileFinderApi | null = null;
+  const cursorPrefix = randomUUID();
+  const findCursorCache = new Map<string, FindCursor>();
+  let findCursorCounter = 0;
+
+  function storeFindCursor(cursor: FindCursor): string {
+    const id = `${cursorPrefix}_f${++findCursorCounter}`;
+    findCursorCache.set(id, cursor);
+    if (findCursorCache.size > 200) {
+      const first = findCursorCache.keys().next().value;
+      if (first) findCursorCache.delete(first);
+    }
+    return id;
+  }
+
+  function getFindCursor(id: string): FindCursor | undefined {
+    return findCursorCache.get(id);
+  }
+  const cursorCache = new Map<string, ToolGrepCursor>();
+  let cursorCounter = 0;
+
+  function storeCursor(cursor: ToolGrepCursor): string {
+    const id = `fff_c${cursorPrefix}_${++cursorCounter}`;
+    cursorCache.set(id, cursor);
+    if (cursorCache.size > 200) {
+      const first = cursorCache.keys().next().value;
+      if (first) cursorCache.delete(first);
+    }
+    return id;
+  }
+
+  function getCursor(id: string): ToolGrepCursor | undefined {
+    return cursorCache.get(id);
+  }
+  let mainFinder: AsyncFinder | null = null;
   let finderCwd: string | null = null;
-  // Concurrent ensureFinder() callers share the same in-flight promise so
-  // FileFinder.create() (which takes native DB locks) runs at most once per
-  // base path at a time — otherwise parallel tool calls would race and
-  // deadlock at the native layer (issue #403).
-  let finderPromise: Promise<FileFinderApi> | null = null;
+  let finderGeneration = 0;
+  // 会话内合并创建请求；跨会话的实际索引由子进程共享。
+  let finderPromise: Promise<AsyncFinder> | null = null;
   let activeCwd = process.cwd();
 
   const config = loadConfig();
@@ -479,7 +486,7 @@ export default function fffExtension(pi: ExtensionAPI) {
   }
 
   // in case cwd changes we need to figure this out
-  function ensureFinder(cwd: string): Promise<FileFinderApi> {
+  function ensureFinder(cwd: string): Promise<AsyncFinder> {
     const optOut = scanOptOutReason(cwd);
     if (optOut) return Promise.reject(new Error(optOut));
 
@@ -488,29 +495,30 @@ export default function fffExtension(pi: ExtensionAPI) {
 
     if (finderPromise) return finderPromise;
 
-    finderPromise = (async () => {
-      if (mainFinder && !mainFinder.isDestroyed) {
-        mainFinder.destroy();
-        mainFinder = null;
-        finderCwd = null;
-      }
-
-      // if the dbs can't be opened the factory falls back to a db-less picker,
-      // e.g. when some other process corrupts the lock
-      if (!pickers) throw new Error("FFF picker factory is not initialized");
-      mainFinder = await pickers.create({
+    const generation = finderGeneration;
+    const factory = pickers;
+    const task = (async () => {
+      if (!factory) throw new Error("FFF picker factory is not initialized");
+      const finder = await factory.create({
         basePath: cwd,
         enableHomeDirScanning,
         enableFsRootScanning,
         followSymlinks,
       });
+      if (generation !== finderGeneration) {
+        finder.destroy();
+        throw new Error("FFF session changed while initializing");
+      }
+      mainFinder = finder;
       finderCwd = cwd;
-      return mainFinder;
-    })().finally(() => {
-      finderPromise = null;
-    });
-
-    return finderPromise;
+      return finder;
+    })();
+    finderPromise = task;
+    const clearPending = () => {
+      if (finderPromise === task) finderPromise = null;
+    };
+    void task.then(clearPending, clearPending);
+    return task;
   }
 
   function stopHomeScanStatus(): void {
@@ -527,26 +535,40 @@ export default function fffExtension(pi: ExtensionAPI) {
     stopHomeScanStatus();
     if (!uiCtx?.ui.setStatus) return;
 
-    const tick = () => {
-      const progress = mainFinder?.getScanProgress?.();
-      if (!progress?.ok || !progress.value.isScanning) {
-        stopHomeScanStatus();
-        return;
+    let polling = false;
+    const generation = finderGeneration;
+    const tick = async () => {
+      if (polling) return;
+      polling = true;
+      const finder = mainFinder;
+      try {
+        const progress = await finder?.getScanProgress();
+        if (generation !== finderGeneration || !homeScanTimer || finder !== mainFinder)
+          return;
+        if (!progress?.ok || !progress.value.isScanning) {
+          stopHomeScanStatus();
+          return;
+        }
+        uiCtx?.ui.setStatus?.(
+          HOME_SCAN_STATUS_KEY,
+          `Agent is indexing $HOME (${progress.value.scannedFilesCount} files), this can lead to high CPU`,
+        );
+      } catch (error) {
+        console.error("[fff] 读取索引进度失败:", error);
+      } finally {
+        polling = false;
       }
-      uiCtx?.ui.setStatus?.(
-        HOME_SCAN_STATUS_KEY,
-        `Agent is indexing $HOME (${progress.value.scannedFilesCount} files), this can lead to high CPU`,
-      );
     };
-
-    homeScanTimer = setInterval(tick, HOME_SCAN_POLL_MS);
-    // Must not hold the process open once pi is done.
-    (homeScanTimer as { unref?: () => void }).unref?.();
-    tick();
+    homeScanTimer = setInterval(() => {
+      void tick();
+    }, HOME_SCAN_POLL_MS);
+    homeScanTimer.unref?.();
+    void tick();
   }
 
   function destroyFinder() {
-    stopHomeScanStatus();
+    finderGeneration++;
+    finderPromise = null;
     if (mainFinder && !mainFinder.isDestroyed) {
       mainFinder.destroy();
       mainFinder = null;
@@ -555,14 +577,18 @@ export default function fffExtension(pi: ExtensionAPI) {
 
     auxPool?.destroy();
     auxPool = null;
+    pickers?.destroy();
+    cursorCache.clear();
+    findCursorCache.clear();
     pickers = null;
+    stopHomeScanStatus();
   }
 
   async function resolveFinderForPath(
     pathParam: string | undefined,
     pattern: string,
     exclude: string | string[] | undefined,
-  ): Promise<{ finder: FileFinderApi; query: string; root: string } | null> {
+  ): Promise<{ finder: AsyncFinder; query: string; root: string } | null> {
     const route = routePathConstraint(pathParam, activeCwd);
     if (!route) return null;
     if (!auxPool) throw new Error("FFF auxiliary finder pool is not initialized");
@@ -583,7 +609,7 @@ export default function fffExtension(pi: ExtensionAPI) {
     const f = await ensureFinder(activeCwd);
     if (signal.aborted) return [];
 
-    const result = f.mixedSearch(query, { pageSize: MENTION_MAX_RESULTS });
+    const result = await f.mixedSearch(query, { pageSize: MENTION_MAX_RESULTS });
     if (!result.ok) return [];
 
     return result.value.items.slice(0, MENTION_MAX_RESULTS).map((mixed: MixedItem) => {
@@ -770,9 +796,13 @@ export default function fffExtension(pi: ExtensionAPI) {
   }
 
   function prepareSession(ctx: ExtensionContext): void {
+    if (activeCwd !== ctx.cwd) destroyFinder();
     activeCwd = ctx.cwd;
     uiCtx = ctx;
-    if (toolsRegistered) return;
+    if (toolsRegistered) {
+      initializeFinderFactories();
+      return;
+    }
 
     // Pi populates extension flag values after loading extensions.
     resolveStartupConfig();
@@ -1006,25 +1036,32 @@ export default function fffExtension(pi: ExtensionAPI) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
       const pattern = params.pattern;
-      const aux = await resolveFinderForPath(params.path, pattern, params.exclude);
+      const resumed = params.cursor ? getCursor(params.cursor) : undefined;
+      if (params.cursor && (!resumed || resumed.tool !== "grep"))
+        throw new Error("FFF cursor expired; start a new search");
+      const aux = resumed
+        ? null
+        : await resolveFinderForPath(params.path, pattern, params.exclude);
 
-      const picker = aux ? aux.finder : await ensureFinder(activeCwd);
+      const picker =
+        resumed?.finder ?? (aux ? aux.finder : await ensureFinder(activeCwd));
+      if (picker.isDestroyed) throw new Error("FFF cursor expired; start a new search");
       const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
       // pageSize caps TOTAL matches across all files (soft cap: the current file
       // is always finished first). maxMatchesPerFile stays decoupled at the engine
       // default so same-file overflow remains reachable via cursor (#825).
       const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
       const context = clampContext(params.context);
-      const query = aux
-        ? aux.query
-        : buildQuery(params.path, pattern, params.exclude, activeCwd);
+      let query =
+        resumed?.query ??
+        (aux ? aux.query : buildQuery(params.path, pattern, params.exclude, activeCwd));
 
       // Auto-detect: regex if the pattern has regex metacharacters AND parses
       // as a valid regex, otherwise plain literal. The fuzzy fallback below
       // only kicks in for plain mode — regex queries are intentional.
       const hasRegexSyntax = pattern !== pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-      let mode: GrepMode = hasRegexSyntax ? "regex" : "plain";
+      let mode: GrepMode = resumed?.mode ?? (hasRegexSyntax ? "regex" : "plain");
       if (mode === "regex") {
         try {
           new RegExp(pattern);
@@ -1059,12 +1096,12 @@ export default function fffExtension(pi: ExtensionAPI) {
       // (case-insensitive when pattern is all lowercase).
       const smartCase = params.caseSensitive !== true;
 
-      const grepResult = picker.grep(query, {
+      const grepResult = await picker.grep(query, {
         mode,
         smartCase,
         maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE,
         pageSize,
-        cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
+        cursor: resumed?.cursor ?? null,
         beforeContext: context,
         afterContext: context,
         classifyDefinitions: true,
@@ -1092,7 +1129,7 @@ export default function fffExtension(pi: ExtensionAPI) {
         const lastSeg = params.path?.split(/[\\/]/).pop() ?? "";
         const pathTargetsFile = /\.[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(lastSeg);
         const fuzzyQuery = pathTargetsFile ? pattern : query;
-        const fuzzy = picker.grep(fuzzyQuery, {
+        const fuzzy = await picker.grep(fuzzyQuery, {
           mode: "fuzzy",
           smartCase,
           maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE,
@@ -1107,6 +1144,8 @@ export default function fffExtension(pi: ExtensionAPI) {
         if (fuzzy.ok && fuzzy.value.items.length > 0) {
           fuzzyNotice = `0 exact matches. Maybe you meant this?`;
           result = fuzzy.value;
+          query = fuzzyQuery;
+          mode = "fuzzy";
         }
       }
 
@@ -1116,7 +1155,9 @@ export default function fffExtension(pi: ExtensionAPI) {
         notices.push(`Invalid regex: ${result.regexFallbackError}, used literal match`);
       }
       if (result.nextCursor) {
-        notices.push(`Continue with cursor="${storeCursor(result.nextCursor)}"`);
+        notices.push(
+          `Continue with cursor="${storeCursor({ cursor: result.nextCursor, finder: picker, tool: "grep", query, mode })}"`,
+        );
       }
 
       if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
@@ -1200,18 +1241,14 @@ export default function fffExtension(pi: ExtensionAPI) {
 
       // if resumed we use the same picker as before
       const resumed = params.cursor ? getFindCursor(params.cursor) : undefined;
-      const pool = auxPool;
-      if (!pool) throw new Error("FFF auxiliary finder pool is not initialized");
+      if (params.cursor && !resumed)
+        throw new Error("FFF cursor expired; start a new search");
       const aux = resumed
-        ? resumed.auxRoot
-          ? {
-              finder: (await pool.acquire(resumed.auxRoot, { exact: true })).finder,
-              root: resumed.auxRoot,
-            }
-          : null
+        ? null
         : await resolveFinderForPath(params.path, params.pattern, params.exclude);
-
-      const picker = aux ? aux.finder : await ensureFinder(activeCwd);
+      const picker =
+        resumed?.finder ?? (aux ? aux.finder : await ensureFinder(activeCwd));
+      if (picker.isDestroyed) throw new Error("FFF cursor expired; start a new search");
       const effectiveLimit = resumed
         ? resumed.pageSize
         : Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
@@ -1226,7 +1263,7 @@ export default function fffExtension(pi: ExtensionAPI) {
       const pageIndex = resumed?.nextPageIndex ?? 0;
       const auxRoot = resumed?.auxRoot ?? aux?.root;
 
-      const searchResult = picker.fileSearch(query, {
+      const searchResult = await picker.fileSearch(query, {
         pageIndex,
         pageSize: effectiveLimit,
       });
@@ -1252,6 +1289,7 @@ export default function fffExtension(pi: ExtensionAPI) {
       if (!formatted.weak && hasMore) {
         const remaining = result.totalMatched - shownSoFar;
         const cursorId = storeFindCursor({
+          finder: picker,
           query,
           pattern,
           pageSize: effectiveLimit,
@@ -1336,18 +1374,25 @@ export default function fffExtension(pi: ExtensionAPI) {
         if (!params.patterns?.length)
           throw new Error("patterns array must have at least 1 element");
 
-        const f = await ensureFinder(activeCwd);
+        const resumed = params.cursor ? getCursor(params.cursor) : undefined;
+        if (params.cursor && (!resumed || resumed.tool !== "multi"))
+          throw new Error("FFF cursor expired; start a new search");
+        const f = resumed?.finder ?? (await ensureFinder(activeCwd));
+        if (f.isDestroyed)
+          throw new Error(
+            "Search cursor expired. Start a new search without the cursor.",
+          );
         const effectiveLimit = Math.max(1, params.limit ?? DEFAULT_GREP_LIMIT);
         const pageSize = Math.min(effectiveLimit, GREP_PAGE_SIZE_MAX);
         const context = clampContext(params.context);
 
-        const grepResult = f.multiGrep({
+        const grepResult = await f.multiGrep({
           patterns: params.patterns,
           constraints: params.constraints,
           maxMatchesPerFile: GREP_MAX_MATCHES_PER_FILE,
           pageSize,
           smartCase: true,
-          cursor: (params.cursor ? getCursor(params.cursor) : null) ?? null,
+          cursor: resumed?.cursor ?? null,
           beforeContext: context,
           afterContext: context,
         });
@@ -1362,7 +1407,7 @@ export default function fffExtension(pi: ExtensionAPI) {
           notices.push(`${effectiveLimit}+ matches (refine patterns)`);
         if (result.nextCursor)
           notices.push(
-            `More available. cursor="${storeCursor(result.nextCursor)}" to continue`,
+            `More available. cursor="${storeCursor({ cursor: result.nextCursor, finder: f, tool: "multi" })}" to continue`,
           );
 
         if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
@@ -1455,7 +1500,7 @@ export default function fffExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const health = mainFinder.healthCheck();
+      const health = await mainFinder.healthCheck();
       if (!health.ok) {
         ctx.ui.notify(`Health check failed: ${health.error}`, "error");
         return;
@@ -1470,7 +1515,7 @@ export default function fffExtension(pi: ExtensionAPI) {
         `Query tracker: ${health.value.queryTracker.initialized ? "active" : "disabled"}`,
       ];
 
-      const progress = mainFinder.getScanProgress();
+      const progress = await mainFinder.getScanProgress();
       if (progress.ok) {
         lines.push(
           `Scanning: ${progress.value.isScanning ? "yes" : "no"} (${progress.value.scannedFilesCount} files)`,
@@ -1489,7 +1534,7 @@ export default function fffExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const result = mainFinder.scanFiles();
+      const result = await mainFinder.scanFiles();
       if (!result.ok) {
         ctx.ui.notify(`Rescan failed: ${result.error}`, "error");
         return;

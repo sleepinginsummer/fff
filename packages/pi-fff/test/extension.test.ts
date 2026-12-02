@@ -98,6 +98,9 @@ const finderModule = {
 mock.module("@ff-labs/fff-node", () => finderModule);
 mock.module("@ff-labs/fff-bun", () => finderModule);
 
+import { mockFinderProcess } from "./mock-finder-process";
+mockFinderProcess(finderModule);
+
 mock.module("@earendil-works/pi-tui", () => ({
   MouseRegion: class MouseRegion {
     constructor(
@@ -287,6 +290,8 @@ describe("pi-fff global config", () => {
       frecencyDbPath: "/config/frecency",
       historyDbPath: "/config/history",
       aiMode: true,
+      disableContentIndexing: true,
+      disableMmapCache: true,
       enableHomeDirScanning: false,
       enableFsRootScanning: true,
       followSymlinks: false,
@@ -323,6 +328,8 @@ describe("pi-fff global config", () => {
       frecencyDbPath: "/flag/frecency",
       historyDbPath: "/env/history",
       aiMode: true,
+      disableContentIndexing: true,
+      disableMmapCache: true,
       enableHomeDirScanning: true,
       enableFsRootScanning: false,
       followSymlinks: false,
@@ -724,6 +731,8 @@ describe("pi-fff autocomplete registration", () => {
         frecencyDbPath: expect.any(String),
         historyDbPath: expect.any(String),
         aiMode: true,
+        disableContentIndexing: true,
+        disableMmapCache: true,
         enableHomeDirScanning: true,
         enableFsRootScanning: false,
         followSymlinks: true,

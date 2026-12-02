@@ -7,14 +7,14 @@ A [pi](https://github.com/badlogic/pi-mono) extension that replaces the built-in
 | Built-in tool | pi-fff replacement | Improvement |
 |---|---|---|
 | `find` (spawns `fd`) | `fffind` (FFF `fileSearch`) | Fuzzy matching, frecency ranking, git-aware, pre-indexed |
-| `grep` (spawns `rg`) | `ffgrep` (FFF `grep`) | SIMD-accelerated, frecency-ordered, mmap-cached, no subprocess |
+| `grep` (spawns `rg`) | `ffgrep` (FFF `grep`) | SIMD-accelerated, frecency-ordered, isolated native process |
 | *(none)* | `fff-multi-grep` (FFF `multiGrep`) | OR-logic multi-pattern search via Aho-Corasick |
 | `@` file autocomplete (fd-backed) | `@` file autocomplete (FFF-backed, default) | Fuzzy ranking from FFF index/frecency |
 
 ### Key advantages over built-in tools
 
-- **No subprocess spawning** — FFF is a Rust native library called through the Node binding. No `fd`/`rg` process per call.
-- **Pre-indexed** — files are indexed in the background at session start. Searches are instant.
+- **原生进程隔离** — FFF 在常驻子进程执行，创建、搜索和销毁都不会同步占用宿主事件循环。
+- **共享文件索引** — 同一宿主内、真实目录和配置相同的会话共用索引，每个会话保留独立租约与分页游标。
 - **Frecency ranking** — files you access often rank higher. Learns across sessions.
 - **Query history** — remembers which files were selected for which queries. Combo boost.
 - **Git-aware** — modified/staged/untracked files are boosted in results.
@@ -22,6 +22,7 @@ A [pi](https://github.com/badlogic/pi-mono) extension that replaces the built-in
 - **Fuzzy file search** — `find` uses fuzzy matching, not glob-only. Typo-tolerant.
 - **Cursor pagination** — grep results include a cursor for fetching the next page.
 
+本 fork 基于正式版 `v0.11.0`，原生绑定固定为 `0.11.0`。默认关闭内容索引和 mmap 预热，保留文件索引、实时内容搜索与文件监听。共享池上限 8 个目录，最后一个租约释放后保留 30 秒；请求超过 30 秒会终止子进程，旧游标随即失效，新搜索会重新创建索引。辅助池仍最多 3 个目录，空闲 5 分钟后主动回收。详见 [fork 说明](../../FORK.md)。
 ## Install
 
 Requirements:
@@ -29,7 +30,7 @@ Requirements:
 
 ### Install as a pi package
 
-**Via npm (recommended):**
+**上游 npm 包（不包含本 fork 的改动）：**
 
 ```bash
 pi install npm:@ff-labs/pi-fff
@@ -44,7 +45,7 @@ pi install -l npm:@ff-labs/pi-fff
 **Via git:**
 
 ```bash
-pi install git:github.com/dmtrKovalenko/fff
+pi install git:github.com/sleepinginsummer/fff@fix/pi-fff-process-isolation
 ```
 
 Pin to a release:

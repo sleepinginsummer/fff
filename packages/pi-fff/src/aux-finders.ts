@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { FileFinderApi } from "@ff-labs/fff-node";
+import type { AsyncFinder } from "./finder-process";
 import type { FilePickerFactory } from "./file-picker";
 import { HOME_DIR } from "./paths";
 
@@ -9,7 +9,7 @@ export const IDLE_TTL_MS = 5 * 60 * 1000;
 
 interface AuxPicker {
   root: string;
-  finder: FileFinderApi;
+  finder: AsyncFinder;
   lastUsed: number;
 }
 
@@ -28,9 +28,14 @@ export class AuxFinderPool {
   // (or a covering) root share one finder/scan instead of each starting a full
   // duplicate traversal — issue #746. Mirrors the main finder's finderPromise.
   private pending = new Map<string, Promise<AuxPicker>>();
+  private closed = false;
+  private timer: ReturnType<typeof setInterval> | null = null;
   constructor(private opts: AuxOpts) {}
 
   destroy(): void {
+    this.closed = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
     for (const e of this.entries) {
       e.finder.destroy();
     }
@@ -42,7 +47,7 @@ export class AuxFinderPool {
   private sweepIdle(now = Date.now()): void {
     const kept: AuxPicker[] = [];
     for (const e of this.entries) {
-      if (now - e.lastUsed > IDLE_TTL_MS) {
+      if (!e.finder.isBusy && now - e.lastUsed > IDLE_TTL_MS) {
         if (!e.finder.isDestroyed) e.finder.destroy();
       } else {
         kept.push(e);
@@ -54,7 +59,8 @@ export class AuxFinderPool {
   async acquire(
     maybeRoot: string,
     opts?: { exact?: boolean },
-  ): Promise<{ finder: FileFinderApi; root: string }> {
+  ): Promise<{ finder: AsyncFinder; root: string }> {
+    if (this.closed) throw new Error("FFF auxiliary finder pool is closed");
     this.sweepIdle();
     let covering: AuxPicker | null = null;
     for (const e of this.entries) {
@@ -87,10 +93,12 @@ export class AuxFinderPool {
   }
 
   private async create(root: string): Promise<AuxPicker> {
-    if (this.entries.length >= MAX_AUX) {
-      let oldest = this.entries[0];
-      for (const e of this.entries) if (e.lastUsed < oldest.lastUsed) oldest = e;
-      if (!oldest.finder.isDestroyed) oldest.finder.destroy();
+    if (this.entries.length + this.pending.size >= MAX_AUX) {
+      const oldest = this.entries
+        .filter((e) => !e.finder.isBusy)
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      if (!oldest) throw new Error("FFF 辅助索引忙，请稍后重试");
+      oldest.finder.destroy();
       this.entries = this.entries.filter((e) => e !== oldest);
     }
 
@@ -108,6 +116,14 @@ export class AuxFinderPool {
       followSymlinks: this.opts.followSymlinks,
     });
 
+    if (this.closed) {
+      finder.destroy();
+      throw new Error("FFF auxiliary finder pool is closed");
+    }
+    if (!this.timer) {
+      this.timer = setInterval(() => this.sweepIdle(), 1_000);
+      this.timer.unref?.();
+    }
     const entry: AuxPicker = { root, finder, lastUsed: Date.now() };
     this.entries.push(entry);
     return entry;

@@ -23,7 +23,7 @@ describe("loadFirst", () => {
       b: () => Promise.resolve({ FileFinder: { create: () => "b" } }),
     };
     const mod = await loadFirst(["a", "b"], loaders);
-    expect(mod.FileFinder.create()).toBe("a");
+    expect(String(mod.FileFinder.create({ basePath: "/test" }))).toBe("a");
   });
 
   test("falls back to the second candidate when the first import fails", async () => {
@@ -32,7 +32,7 @@ describe("loadFirst", () => {
       b: () => Promise.resolve({ FileFinder: { create: () => "b" } }),
     };
     const mod = await loadFirst(["a", "b"], loaders);
-    expect(mod.FileFinder.create()).toBe("b");
+    expect(String(mod.FileFinder.create({ basePath: "/test" }))).toBe("b");
   });
 
   test("throws the last error when every candidate fails", async () => {

@@ -37,12 +37,12 @@
     "access": "public"
   },
   "scripts": {
-    "test": "bun test test/",
+    "test": "bun test test/ && bun test ./test/finder-process.integration.ts && node test/native-integration.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ff-labs/fff-bun": "*",
-    "@ff-labs/fff-node": "*"
+    "@ff-labs/fff-bun": "0.11.0",
+    "@ff-labs/fff-node": "0.11.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
