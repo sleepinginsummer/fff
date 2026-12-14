@@ -20,6 +20,7 @@ import {
 import { findBinary } from "./download";
 import { embeddedLibPath } from "./embedded";
 import type {
+  DefinitionMode,
   DirItem,
   DirSearchResult,
   FileItem,
@@ -35,7 +36,7 @@ import type {
   WatchEvent,
   WatchEventKind,
 } from "./fff-api";
-import { createGrepCursor, err } from "./fff-api";
+import { createGrepCursor, definitionModeToInt, err } from "./fff-api";
 
 /** Grep mode constants matching the C API (u8). */
 const GREP_MODE_PLAIN = 0;
@@ -153,7 +154,7 @@ const ffiDefinition = {
       FFIType.bool, // enforce_time_budget
       FFIType.u32, // before_context
       FFIType.u32, // after_context
-      FFIType.bool, // classify_definitions
+      FFIType.u8, // classify_definitions
     ],
     returns: FFIType.ptr,
   },
@@ -173,7 +174,7 @@ const ffiDefinition = {
       FFIType.bool, // enforce_time_budget
       FFIType.u32, // before_context
       FFIType.u32, // after_context
-      FFIType.bool, // classify_definitions
+      FFIType.u8, // classify_definitions
     ],
     returns: FFIType.ptr,
   },
@@ -416,9 +417,10 @@ const RES_ERROR = 8; // *mut c_char (8)
 const RES_HANDLE = 16; // *mut c_void (8)
 const RES_INT_VALUE = 24; // i64         (8)
 
-// MUST match `crates/fff-c/src/ffi_types.rs::FffCreateOptions`
-const FFF_CREATE_OPTIONS_VERSION = 1;
-const FFF_CREATE_OPTIONS_SIZE = 88;
+// MUST match `FffCreateOptions` in ffi_types.rs.
+const FFF_CREATE_OPTIONS_VERSION = 3;
+const LEGACY_CREATE_OPTIONS_VERSION = 1;
+const FFF_CREATE_OPTIONS_SIZE = 104;
 const FCO_VERSION = 0;
 const FCO_BASE_PATH = 8;
 const FCO_FRECENCY_DB_PATH = 16;
@@ -434,6 +436,9 @@ const FCO_CACHE_BUDGET_MAX_BYTES = 64;
 const FCO_CACHE_BUDGET_MAX_FILE_SIZE = 72;
 const FCO_ENABLE_FS_ROOT_SCANNING = 80;
 const FCO_ENABLE_HOME_DIR_SCANNING = 81;
+const FCO_EXTRA_IGNORE = 88;
+const FCO_DISABLE_GIT = 96;
+const FCO_DISABLE_IGNORE_FILES = 97;
 
 function readResultEnvelope(
   resultPtr: Pointer | null,
@@ -520,16 +525,7 @@ export type NativeHandle = Pointer;
 /**
  * Create a new file finder instance.
  *
- * Hand-encodes a [`FffCreateOptions`] struct (88 bytes, locked offsets — see
- * `crates/fff-c/src/ffi_types.rs::options_layout_tests`) into a Buffer and
- * passes its pointer to `fff_create_instance_with`. Inner cstring addresses
- * come from Bun's native `ptr(buffer)` primitive — no round-trip helpers,
- * no struct support gaps.
- *
- * Adding new options later means: (1) appending the field to
- * `FffCreateOptions` in Rust, (2) bumping `FFF_CREATE_OPTIONS_VERSION`,
- * (3) extending `FFF_CREATE_OPTIONS_SIZE` + offsets here. The C entry point
- * never changes.
+ * Encodes the versioned create options and passes them to `fff_create_instance_with`.
  */
 export function ffiCreate(
   basePath: string,
@@ -547,7 +543,11 @@ export function ffiCreate(
   cacheBudgetMaxFileSize: bigint,
   enableFsRootScanning: boolean,
   enableHomeDirScanning: boolean,
+  extraIgnore: string,
+  disableGit = false,
+  disableIgnoreFiles = false,
 ): Result<NativeHandle> {
+  if (extraIgnore.includes("\0")) return err("extraIgnore cannot contain NUL bytes");
   const library = loadLibrary();
 
   // Keep cstring buffers alive across the FFI call. Bun's `ptr()` returns
@@ -557,9 +557,15 @@ export function ffiCreate(
   const historyCStr = encodeCStringBuf(historyDbPath);
   const logFileCStr = encodeCStringBuf(logFilePath);
   const logLevelCStr = encodeCStringBuf(logLevel);
+  const extraIgnoreCStr = encodeCStringBuf(extraIgnore);
+
+  const version =
+    extraIgnoreCStr || disableGit || disableIgnoreFiles
+      ? FFF_CREATE_OPTIONS_VERSION
+      : LEGACY_CREATE_OPTIONS_VERSION;
 
   const opts = Buffer.alloc(FFF_CREATE_OPTIONS_SIZE);
-  opts.writeUInt32LE(FFF_CREATE_OPTIONS_VERSION, FCO_VERSION);
+  opts.writeUInt32LE(version, FCO_VERSION);
   writePtrLE(opts, FCO_BASE_PATH, basePathCStr);
   writePtrLE(opts, FCO_FRECENCY_DB_PATH, frecencyCStr);
   writePtrLE(opts, FCO_HISTORY_DB_PATH, historyCStr);
@@ -574,6 +580,9 @@ export function ffiCreate(
   opts.writeBigUInt64LE(cacheBudgetMaxFileSize, FCO_CACHE_BUDGET_MAX_FILE_SIZE);
   opts.writeUInt8(enableFsRootScanning ? 1 : 0, FCO_ENABLE_FS_ROOT_SCANNING);
   opts.writeUInt8(enableHomeDirScanning ? 1 : 0, FCO_ENABLE_HOME_DIR_SCANNING);
+  writePtrLE(opts, FCO_EXTRA_IGNORE, extraIgnoreCStr);
+  opts.writeUInt8(disableGit ? 1 : 0, FCO_DISABLE_GIT);
+  opts.writeUInt8(disableIgnoreFiles ? 1 : 0, FCO_DISABLE_IGNORE_FILES);
 
   const resultPtr = library.symbols.fff_create_instance_with(ptr(opts));
 
@@ -661,7 +670,8 @@ const SC_FREC = 16; // i32         (4)
 const SC_DIST = 20; // i32         (4)
 const SC_CURFILE = 24; // i32         (4)
 const SC_COMBO = 28; // i32         (4)
-const SC_EXACT = 32; // bool        (1 + 7 pad)
+const SC_PATH_ALIGN = 32; // i32         (4)
+const SC_EXACT = 36; // bool        (1 + 3 pad)
 const SC_MTYPE = 40; // *mut c_char (8)
 const SC_SIZE_OF = 48;
 
@@ -701,6 +711,7 @@ function readScoreStruct(p: number): Score {
     distancePenalty: read.i32(pp, SC_DIST),
     currentFilePenalty: read.i32(pp, SC_CURFILE),
     comboMatchBoost: read.i32(pp, SC_COMBO),
+    pathAlignmentBonus: read.i32(pp, SC_PATH_ALIGN),
     exactMatch: read.u8(pp, SC_EXACT) !== 0,
     matchType: readCString(read.ptr(pp, SC_MTYPE)) ?? "",
   };
@@ -1253,8 +1264,11 @@ export function ffiLiveGrep(
   enforceTimeBudget: boolean,
   beforeContext: number,
   afterContext: number,
-  classifyDefinitions: boolean,
+  classifyDefinitions: DefinitionMode | boolean,
 ): Result<GrepResult> {
+  const definitionMode = definitionModeToInt(classifyDefinitions);
+  if (definitionMode === undefined) return err("Invalid classifyDefinitions mode");
+
   const library = loadLibrary();
   const resultPtr = library.symbols.fff_live_grep_ex(
     handle,
@@ -1269,7 +1283,7 @@ export function ffiLiveGrep(
     enforceTimeBudget,
     beforeContext,
     afterContext,
-    classifyDefinitions,
+    definitionMode,
   );
   return parseGrepResult(resultPtr);
 }
@@ -1290,8 +1304,11 @@ export function ffiMultiGrep(
   enforceTimeBudget: boolean,
   beforeContext: number,
   afterContext: number,
-  classifyDefinitions: boolean,
+  classifyDefinitions: DefinitionMode | boolean,
 ): Result<GrepResult> {
+  const definitionMode = definitionModeToInt(classifyDefinitions);
+  if (definitionMode === undefined) return err("Invalid classifyDefinitions mode");
+
   const library = loadLibrary();
   const resultPtr = library.symbols.fff_multi_grep_ex(
     handle,
@@ -1306,7 +1323,7 @@ export function ffiMultiGrep(
     enforceTimeBudget,
     beforeContext,
     afterContext,
-    classifyDefinitions,
+    definitionMode,
   );
   return parseGrepResult(resultPtr);
 }

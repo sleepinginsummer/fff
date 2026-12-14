@@ -4,6 +4,6 @@
     "extensions": ["./packages/pi-fff/src/index.ts"]
   },
   "dependencies": {
-    "@ff-labs/fff-node": "0.11.0"
+    "@ff-labs/fff-node": "0.11.1-nightly.405c75a"
   }
 }

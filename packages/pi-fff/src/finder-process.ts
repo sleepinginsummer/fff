@@ -178,9 +178,9 @@ export function acquireFinder(
   options: InitOptions,
   onDbFailure?: (error: string) => void,
 ): Promise<AsyncFinder> {
-  // 扩展会按会话重新加载模块；只共享进程，UI、游标和租约仍属于各自会话。
-  const shared = globalThis as typeof globalThis & { __piFffProcessV1?: FinderProcess };
-  if (!shared.__piFffProcessV1 || shared.__piFffProcessV1.closed)
-    shared.__piFffProcessV1 = new FinderProcess();
-  return shared.__piFffProcessV1.acquire(options, onDbFailure);
+  // 新版声明搜索需要新版绑定，重载后不能借用仍服务旧会话的 V1 进程。
+  const shared = globalThis as typeof globalThis & { __piFffProcessV2?: FinderProcess };
+  if (!shared.__piFffProcessV2 || shared.__piFffProcessV2.closed)
+    shared.__piFffProcessV2 = new FinderProcess();
+  return shared.__piFffProcessV2.acquire(options, onDbFailure);
 }

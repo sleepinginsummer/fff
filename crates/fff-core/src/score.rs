@@ -1,16 +1,21 @@
 use crate::{
     git::is_modified_status,
     index::constraints::apply_constraints,
-    path_utils::calculate_distance_penalty,
+    match_offsets::char_indices_to_byte_offsets,
+    parallelism::SEARCH_THREAD_POOL,
+    path_utils::DirectoryDistance,
     simd_path::{ArenaPtr, MAX_PATH_CHUNKS},
-    sort_buffer::{sort_by_key_with_buffer, sort_with_buffer},
+    sort_buffer::sort_with_buffer,
     types::{DirItem, FileItem, Score, ScoringContext},
 };
 use fff_query_parser::{FFFQuery, FuzzyQuery};
 use neo_frizbee::Scoring;
 use rayon::prelude::*;
 use smallvec::SmallVec;
-use std::{borrow::Cow, path::MAIN_SEPARATOR};
+use std::{
+    path::MAIN_SEPARATOR,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 enum FileItems<'a> {
     All(&'a [FileItem]),
@@ -58,7 +63,7 @@ fn match_fuzzy_parts(
     max_threads: usize,
     arena: ArenaPtr,
 ) -> Vec<neo_frizbee::Match> {
-    let valid_parts: Vec<&str> = fuzzy_parts
+    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
         .iter()
         .copied()
         .filter(|p| p.len() >= 2)
@@ -69,15 +74,23 @@ fn match_fuzzy_parts(
         return vec![];
     }
 
-    // Index-based resolver: no `Vec<&FileItem>` materialization for either the
-    // full list or the per-part subsets, and a single monomorphized hot loop.
-    let first_part_matches = neo_frizbee::match_range_parallel_resolved(
-        valid_parts[0],
+    let reverse_pair = valid_parts.len() == 2 && valid_parts[1].len() > valid_parts[0].len();
+    let first_part = usize::from(reverse_pair);
+    let mut first_options = *options;
+    if reverse_pair {
+        first_options.max_typos = options
+            .max_typos
+            .map(|t| t.min(valid_parts[1].len() as u16));
+    }
+
+    // Narrow two-part queries with the longer part before scoring the shorter part.
+    let first_part_matches = match_path_range(
+        valid_parts[first_part],
         working_files.len(),
         &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
             resolve_file_chunks(working_files.index(index as usize), arena, buf)
         },
-        options,
+        &first_options,
         max_threads,
     );
 
@@ -87,14 +100,20 @@ fn match_fuzzy_parts(
 
     let total_parts = valid_parts.len() as u32;
     let mut matches = first_part_matches;
-    for part in valid_parts[1..].iter() {
+    for (part_index, part) in valid_parts
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != first_part)
+    {
         let mut part_options = *options;
-        part_options.max_typos = options.max_typos.map(|t| t.min(part.len() as u16));
+        if part_index > 0 {
+            part_options.max_typos = options.max_typos.map(|t| t.min(part.len() as u16));
+        }
 
         // Match only the files that survived the previous round, addressed
         // through the previous matches without collecting a subset.
         let survivors = &matches;
-        let sub_matches = neo_frizbee::match_range_parallel_resolved(
+        let sub_matches = match_path_range(
             part,
             survivors.len(),
             &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
@@ -120,7 +139,11 @@ fn match_fuzzy_parts(
                 neo_frizbee::Match {
                     index: prev.index,
                     score: avg.min(u16::MAX as u32) as u16,
-                    end_col: prev.end_col, // keep first part's position for filename bonus
+                    end_col: if reverse_pair {
+                        sm.end_col
+                    } else {
+                        prev.end_col
+                    },
                     exact: prev.exact && sm.exact,
                 }
             })
@@ -139,27 +162,143 @@ pub(crate) fn fuzzy_match_and_score_files<'a>(
     base_arena: ArenaPtr,
     overflow_arena: ArenaPtr,
 ) -> (Vec<&'a FileItem>, Vec<Score>, usize) {
+    if fuzzy_parts(context.query).is_none() {
+        return rank_by_frecency(files, context, base_count, base_arena, overflow_arena);
+    }
+
     // Process overflow files first: newly added files (created after the
     // initial scan) live in the overflow arena and are more likely to be
-    // relevant to the current search.
-    //
-    // putting them first in the list makes sorting more efficient and gives
-    // them tiebreaker advantage in case sorting is the same
-    let results = if files.len() > base_count {
-        let mut results = match_and_score_in_arena(&files[base_count..], context, overflow_arena);
+    // relevant to the current search. Exact ties are broken by index order.
+    let (results, total_matched) = if files.len() > base_count {
+        let (mut results, overflow_matched) =
+            match_and_score_in_arena(&files[base_count..], context, overflow_arena);
+        let (base_results, base_matched) =
+            match_and_score_in_arena(&files[..base_count], context, base_arena);
+        results.extend(base_results);
 
-        results.extend(match_and_score_in_arena(
-            &files[..base_count],
-            context,
-            base_arena,
-        ));
-
-        results
+        (results, overflow_matched + base_matched)
     } else {
         match_and_score_in_arena(files, context, base_arena)
     };
 
-    sort_and_paginate(results, context)
+    let (items, scores, _) = sort_and_paginate(results, context, |score| score.total);
+    (items, scores, total_matched)
+}
+
+// Ranks on a 16-byte (file, total) pair and builds the full Score only for the page.
+fn rank_by_frecency<'a>(
+    files: &'a [FileItem],
+    context: &ScoringContext,
+    base_count: usize,
+    base_arena: ArenaPtr,
+    overflow_arena: ArenaPtr,
+) -> (Vec<&'a FileItem>, Vec<Score>, usize) {
+    let base_count = base_count.min(files.len());
+    let keep = context
+        .pagination
+        .offset
+        .saturating_add(context.pagination.limit);
+    let mut total_matched = 0;
+    let mut totals: Vec<(&FileItem, i32)> = Vec::new();
+    for (slice, arena) in [
+        (&files[base_count..], overflow_arena),
+        (&files[..base_count], base_arena),
+    ] {
+        if slice.is_empty() {
+            continue;
+        }
+        let Some(working_files) = filter_by_constraints(slice, context, arena) else {
+            continue;
+        };
+        if let FileItems::All(files) = &working_files
+            && context.pagination.limit > 0
+            && keep <= 128
+            && files.len() >= 65_536
+        {
+            let chunk_top = |chunk: &'a [FileItem]| {
+                let mut best = Vec::with_capacity(keep * 2);
+                let mut cutoff: Option<(&FileItem, i32)> = None;
+                let mut count = 0;
+                let compare = |a: &(&FileItem, i32), b: &(&FileItem, i32)| {
+                    compare_file_scores(a.0, a.1, b.0, b.1)
+                };
+                for file in chunk.iter().filter(|file| !file.is_deleted()) {
+                    count += 1;
+                    let candidate = (file, frecency_total(file, context, arena));
+                    if cutoff.is_some_and(|worst| !compare(&candidate, &worst).is_lt()) {
+                        continue;
+                    }
+                    best.push(candidate);
+                    if best.len() == keep * 2 {
+                        best.select_nth_unstable_by(keep - 1, compare);
+                        best.truncate(keep);
+                        cutoff = best.last().copied();
+                    }
+                }
+                if best.len() > keep {
+                    best.select_nth_unstable_by(keep - 1, compare);
+                    best.truncate(keep);
+                }
+                (count, best)
+            };
+            let chunks: Vec<_> = if context.max_threads > 1 {
+                files
+                    .par_chunks(SCORING_CHUNK_SIZE)
+                    .with_min_len((files.len() / SCORING_CHUNK_SIZE / context.max_threads).max(1))
+                    .map(chunk_top)
+                    .collect()
+            } else {
+                files.chunks(SCORING_CHUNK_SIZE).map(chunk_top).collect()
+            };
+            for (count, best) in chunks {
+                total_matched += count;
+                totals.extend(best);
+            }
+        } else {
+            let previous = totals.len();
+            frecency_totals(&working_files, context, arena, &mut totals);
+            total_matched += totals.len() - previous;
+        }
+    }
+
+    let (items, _, _) = sort_and_paginate(totals, context, |total| *total);
+    let scores = items
+        .iter()
+        .map(|file| {
+            let arena = if file.is_overflow() {
+                overflow_arena
+            } else {
+                base_arena
+            };
+            frecency_score(file, context, arena)
+        })
+        .collect();
+    (items, scores, total_matched)
+}
+
+fn fuzzy_parts<'q>(query: &'q FFFQuery<'q>) -> Option<&'q [&'q str]> {
+    match &query.fuzzy_query {
+        FuzzyQuery::Text(t) if t.len() >= 2 => Some(std::slice::from_ref(t)),
+        FuzzyQuery::Parts(parts) if !parts.is_empty() => Some(parts.as_slice()),
+        _ => None,
+    }
+}
+
+// None when constraints exclude every file.
+fn filter_by_constraints<'a>(
+    files: &'a [FileItem],
+    context: &ScoringContext,
+    arena: ArenaPtr,
+) -> Option<FileItems<'a>> {
+    let constraints = &context.query.constraints;
+    if constraints.is_empty() {
+        return Some(FileItems::All(files));
+    }
+    match apply_constraints(files, constraints, arena, arena) {
+        Some(filtered) if !filtered.is_empty() => Some(FileItems::Filtered(filtered)),
+        Some(_) => None,
+        None => Some(FileItems::All(files)),
+    }
 }
 
 pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
@@ -169,10 +308,10 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
     base_arena: ArenaPtr,
     overflow_arena: ArenaPtr,
 ) -> Vec<SmallVec<[(u32, u32); 4]>> {
-    let parts: Vec<&str> = match &query.fuzzy_query {
-        FuzzyQuery::Text(text) if text.len() >= 2 => vec![*text],
+    let parts: SmallVec<[&str; 4]> = match &query.fuzzy_query {
+        FuzzyQuery::Text(text) if text.len() >= 2 => smallvec::smallvec![*text],
         FuzzyQuery::Parts(parts) => parts.iter().copied().filter(|p| p.len() >= 2).collect(),
-        _ => Vec::new(),
+        _ => SmallVec::new(),
     };
 
     let mut ranges_by_item = vec![SmallVec::new(); items.len()];
@@ -180,16 +319,23 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
         return ranges_by_item;
     }
 
-    let paths: Vec<String> = items
+    let mut paths = String::with_capacity(items.iter().map(|item| item.relative_path_len()).sum());
+    for item in items {
+        let arena = if item.is_overflow() {
+            overflow_arena
+        } else {
+            base_arena
+        };
+        item.path.append_to_string(arena, &mut paths);
+    }
+
+    let mut start = 0;
+    let path_strs: Vec<&str> = items
         .iter()
         .map(|item| {
-            let arena = if item.is_overflow() {
-                overflow_arena
-            } else {
-                base_arena
-            };
-            let mut path = String::with_capacity(item.relative_path_len());
-            item.write_relative_path_from_arena(arena, &mut path);
+            let end = start + item.relative_path_len();
+            let path = &paths[start..end];
+            start = end;
             path
         })
         .collect();
@@ -208,8 +354,6 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
         ..Default::default()
     };
 
-    // Match on `&str` so this shares frizbee's instantiation with fuzzy grep.
-    let path_strs: Vec<&str> = paths.iter().map(String::as_str).collect();
     for (idx, part) in parts.iter().copied().enumerate() {
         let mut part_config = config;
         if idx > 0 {
@@ -219,7 +363,7 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
         let mut matcher = neo_frizbee::Matcher::new(part, &part_config);
         for mut matched in matcher.match_list_indices(&path_strs) {
             let item_idx = matched.index as usize;
-            let Some(path) = paths.get(item_idx) else {
+            let Some(path) = path_strs.get(item_idx) else {
                 continue;
             };
 
@@ -235,55 +379,31 @@ pub(crate) fn fuzzy_match_byte_offsets_for_page<'q>(
     ranges_by_item
 }
 
-fn char_indices_to_byte_offsets(line: &str, char_indices: &[u32]) -> SmallVec<[(u32, u32); 4]> {
-    let char_byte_ranges: Vec<(usize, usize)> = line
-        .char_indices()
-        .map(|(byte_pos, ch)| (byte_pos, byte_pos + ch.len_utf8()))
-        .collect();
-    let mut result: SmallVec<[(u32, u32); 4]> = SmallVec::with_capacity(char_indices.len());
-
-    for &char_idx in char_indices {
-        let Some(&(start, end)) = char_byte_ranges.get(char_idx as usize) else {
-            continue;
-        };
-
-        if let Some(last) = result.last_mut()
-            && last.1 == start as u32
-        {
-            last.1 = end as u32;
-            continue;
-        }
-
-        result.push((start as u32, end as u32));
-    }
-
-    result
-}
-
 fn merge_byte_offsets(mut ranges: SmallVec<[(u32, u32); 4]>) -> SmallVec<[(u32, u32); 4]> {
     if ranges.len() <= 1 {
         return ranges;
     }
 
     ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let mut merged: SmallVec<[(u32, u32); 4]> = SmallVec::with_capacity(ranges.len());
-
-    for (start, end) in ranges {
+    let mut merged = 0;
+    for index in 0..ranges.len() {
+        let (start, end) = ranges[index];
         if end <= start {
             continue;
         }
 
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
+        if merged > 0 && start <= ranges[merged - 1].1 {
+            let last = &mut ranges[merged - 1];
             last.1 = last.1.max(end);
             continue;
         }
 
-        merged.push((start, end));
+        ranges[merged] = (start, end);
+        merged += 1;
     }
 
-    merged
+    ranges.truncate(merged);
+    ranges
 }
 
 /// Resolve a DirItem's chunked path into frizbee's pointer buffer.
@@ -313,7 +433,7 @@ fn match_fuzzy_parts_dirs(
     arena: ArenaPtr,
     overflow_arena: ArenaPtr,
 ) -> Vec<neo_frizbee::Match> {
-    let valid_parts: Vec<&str> = fuzzy_parts
+    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
         .iter()
         .copied()
         .filter(|p| p.len() >= 2)
@@ -323,7 +443,7 @@ fn match_fuzzy_parts_dirs(
         return vec![];
     }
 
-    let first_part_matches = neo_frizbee::match_range_parallel_resolved(
+    let first_part_matches = match_path_range(
         valid_parts[0],
         working_dirs.len(),
         &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
@@ -346,7 +466,7 @@ fn match_fuzzy_parts_dirs(
         // Match only the dirs that survived the previous round, addressed
         // through the previous matches without collecting a subset.
         let survivors = &matches;
-        let sub_matches = neo_frizbee::match_range_parallel_resolved(
+        let sub_matches = match_path_range(
             part,
             survivors.len(),
             &|index, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
@@ -417,7 +537,7 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
         }
     };
 
-    let valid_parts: Vec<&str> = fuzzy_parts
+    let valid_parts: SmallVec<[&str; 4]> = fuzzy_parts
         .iter()
         .copied()
         .filter(|p| p.len() >= 2)
@@ -456,6 +576,7 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
 
     let mut dir_buf = String::with_capacity(64);
     let mut dirname_buf = String::with_capacity(32);
+    let distance = context.current_file.map(DirectoryDistance::new);
 
     let results: Vec<(&DirItem, Score)> = path_matches
         .into_iter()
@@ -470,9 +591,9 @@ pub(crate) fn fuzzy_match_and_score_dirs<'a>(
             let frecency_boost = base_score.saturating_mul(dir.max_access_frecency()) / 100;
 
             // Distance penalty from current file's directory.
-            let distance_penalty = if context.current_file.is_some() {
+            let distance_penalty = if let Some(distance) = &distance {
                 dir.path.write_to_string(dir_arena, &mut dir_buf);
-                calculate_distance_penalty(context.current_file, &dir_buf)
+                distance.penalty(&dir_buf)
             } else {
                 0
             };
@@ -577,21 +698,20 @@ fn sort_and_paginate_dirs<'a>(
     let items_needed = offset.saturating_add(limit).min(total_matched);
     let use_partial_sort = items_needed < total_matched / 2 && total_matched > 100;
 
+    let compare = |a: &(&DirItem, Score), b: &(&DirItem, Score)| {
+        b.1.total
+            .cmp(&a.1.total)
+            .then_with(|| std::ptr::from_ref(a.0).cmp(&std::ptr::from_ref(b.0)))
+    };
     if use_partial_sort {
-        results.select_nth_unstable_by(items_needed - 1, |a, b| b.1.total.cmp(&a.1.total));
+        results.select_nth_unstable_by(items_needed - 1, compare);
         results.truncate(items_needed);
     }
 
-    sort_with_buffer(&mut results, |a, b| b.1.total.cmp(&a.1.total));
+    sort_with_buffer(&mut results, compare);
 
-    if results.len() > limit {
-        let page_end = std::cmp::min(offset + limit, results.len());
-        let page_size = page_end - offset;
-        results.drain(0..offset);
-        results.truncate(page_size);
-    }
-
-    let (items, scores): (Vec<&DirItem>, Vec<Score>) = results.into_iter().unzip();
+    let (items, scores): (Vec<&DirItem>, Vec<Score>) =
+        results.into_iter().skip(offset).take(limit).unzip();
     (items, scores, total_matched)
 }
 
@@ -599,33 +719,32 @@ fn match_and_score_in_arena<'a>(
     files: &'a [FileItem],
     context: &ScoringContext,
     arena: ArenaPtr,
-) -> Vec<(&'a FileItem, Score)> {
+) -> (Vec<(&'a FileItem, Score)>, usize) {
+    if context.current_file.is_some() {
+        match_and_score_in_arena_inner::<true>(files, context, arena)
+    } else {
+        match_and_score_in_arena_inner::<false>(files, context, arena)
+    }
+}
+
+fn match_and_score_in_arena_inner<'a, const WITH_CURRENT_FILE: bool>(
+    files: &'a [FileItem],
+    context: &ScoringContext,
+    arena: ArenaPtr,
+) -> (Vec<(&'a FileItem, Score)>, usize) {
     if files.is_empty() {
-        return vec![];
+        return (vec![], 0);
     }
 
-    let parsed = context.query;
-    let working_files: FileItems<'a> = if parsed.constraints.is_empty() {
-        FileItems::All(files)
-    } else {
-        match apply_constraints(files, &parsed.constraints, arena, arena) {
-            Some(filtered) if !filtered.is_empty() => FileItems::Filtered(filtered),
-            Some(_) => {
-                return vec![];
-            }
-            None => FileItems::All(files),
-        }
+    let Some(working_files) = filter_by_constraints(files, context, arena) else {
+        return (vec![], 0);
     };
-
-    let fuzzy_parts: &[&str] = match &parsed.fuzzy_query {
-        FuzzyQuery::Text(t) if t.len() >= 2 => std::slice::from_ref(t),
-        FuzzyQuery::Parts(parts) if !parts.is_empty() => parts.as_slice(),
-        _ => {
-            return score_filtered_by_frecency(&working_files, context, arena);
-        }
+    let Some(fuzzy_parts) = fuzzy_parts(context.query) else {
+        // Frecency-only queries are ranked by `rank_by_frecency` before reaching here.
+        let results = frecency_scores(&working_files, context, arena);
+        let total_matched = results.len();
+        return (results, total_matched);
     };
-
-    debug_assert!(!fuzzy_parts.is_empty());
     let has_uppercase = fuzzy_parts
         .iter()
         .any(|p| p.chars().any(|c| c.is_uppercase()));
@@ -657,54 +776,24 @@ fn match_and_score_in_arena<'a>(
     let main_needle = fuzzy_parts[0].as_bytes(); // safe
     let main_needle_len = main_needle.len() as u16;
 
-    let mut fallback_indices: Vec<u32> = Vec::new();
-    let filename_fallback_matches = if query_contains_path_separator || path_matches.len() > 15_000
-    {
-        vec![]
-    } else {
-        let mut fallback_filenames: Vec<Cow<'_, str>> = Vec::new();
+    let check_filename = !query_contains_path_separator && path_matches.len() <= 15_000;
+    let distance = context
+        .current_file
+        .filter(|_| WITH_CURRENT_FILE)
+        .map(DirectoryDistance::new);
+    let combo_path = context
+        .last_same_query_match
+        .as_ref()
+        .map(|entry| entry.file_path.to_string_lossy());
 
-        for (i, path_match) in path_matches.iter().enumerate() {
-            let file = working_files.index(path_match.index as usize);
-            let filename_start = file.filename_offset_in_relative_path() as u16;
-            let match_start_approx = path_match.end_col.saturating_sub(main_needle_len - 1);
-
-            if match_start_approx < filename_start {
-                fallback_indices.push(i as u32);
-                fallback_filenames.push(file.path.filename_cow(arena));
-            }
-        }
-
-        if fallback_filenames.is_empty() {
-            vec![]
-        } else {
-            // Match on `&str` so frizbee reuses the instantiation its index
-            // resolver already emits instead of a separate `Cow<str>` copy.
-            let filename_strs: Vec<&str> = fallback_filenames.iter().map(Cow::as_ref).collect();
-            let mut matches = neo_frizbee::Matcher::new(fuzzy_parts[0], &options)
-                .match_list_parallel(
-                    &filename_strs,
-                    if path_matches.len() > 4096 {
-                        context.max_threads.div_ceil(2048)
-                    } else {
-                        1
-                    },
-                );
-
-            sort_by_key_with_buffer(&mut matches, |m| fallback_indices[m.index as usize]);
-            matches
-        }
-    };
-
-    let mut next_filename_match_cursor = 0;
-    let mut dir_buf = String::with_capacity(64);
-    let mut fname_buf = String::with_capacity(32);
-    let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-
-    let results: Vec<_> = path_matches
-        .into_iter()
-        .enumerate()
-        .map(|(match_idx, path_match)| {
+    let score_match =
+        |bufs: &mut ScoreBuffers, path_match: &neo_frizbee::Match| -> (&'a FileItem, Score) {
+            let ScoreBuffers {
+                dir_buf,
+                fname_buf,
+                last_dir_penalty,
+                filename_matcher,
+            } = bufs;
             let file_idx = path_match.index as usize;
             let file = working_files.index(file_idx);
 
@@ -718,12 +807,18 @@ fn match_and_score_in_arena<'a>(
             };
             let git_recency_boost = file.git_recency_score as i32;
 
-            if context.current_file.is_some() || context.last_same_query_match.is_some() {
-                file.write_dir_str(arena, &mut dir_buf);
-            }
-
-            let distance_penalty = if context.current_file.is_some() {
-                calculate_distance_penalty(context.current_file, &dir_buf)
+            let distance_penalty = if WITH_CURRENT_FILE && let Some(distance) = &distance {
+                if let Some((parent, penalty)) = *last_dir_penalty
+                    && parent == file.parent_dir_index
+                    && parent != u32::MAX
+                {
+                    penalty
+                } else {
+                    file.write_dir_str(arena, dir_buf);
+                    let penalty = distance.penalty(dir_buf);
+                    *last_dir_penalty = Some((file.parent_dir_index, penalty));
+                    penalty
+                }
             } else {
                 0
             };
@@ -732,39 +827,32 @@ fn match_and_score_in_arena<'a>(
             let match_start_approx = path_match.end_col.saturating_sub(main_needle_len - 1);
 
             let end_col_filename_match = match_start_approx >= filename_start;
-            let simd_filename_match = if !end_col_filename_match {
-                filename_fallback_matches
-                    .get(next_filename_match_cursor)
-                    .and_then(|m| {
-                        if fallback_indices[m.index as usize] == match_idx as u32 {
-                            next_filename_match_cursor += 1;
-                            Some(m)
-                        } else {
-                            None
-                        }
-                    })
+            let fname_len = file.path.byte_len as usize - filename_start as usize;
+            let check_exact = end_col_filename_match && main_needle.len() == fname_len;
+            let check_fallback = !end_col_filename_match && check_filename;
+            let check_special = !end_col_filename_match && (5..=11).contains(&fname_len);
+            let filename = if check_exact || check_fallback || check_special {
+                file.path.filename_str(arena, fname_buf)
+            } else {
+                ""
+            };
+            let simd_filename_match = if check_fallback {
+                filename_matcher
+                    .get_or_insert_with(|| neo_frizbee::Matcher::new(fuzzy_parts[0], &options))
+                    .match_one(filename, 0)
             } else {
                 None
             };
 
             let is_filename_match = end_col_filename_match || simd_filename_match.is_some();
-            let fname_len = file.path.byte_len as usize - file.path.filename_offset as usize;
-
             let is_exact_filename = simd_filename_match.is_some_and(|m| m.exact)
-                || (end_col_filename_match && main_needle_len as usize == fname_len && {
-                    file.write_file_name_from_arena(arena, &mut fname_buf);
-                    main_needle.eq_ignore_ascii_case(fname_buf.as_bytes())
-                });
+                || (check_exact && main_needle.eq_ignore_ascii_case(filename.as_bytes()));
 
             let mut has_special_filename_bonus = false;
             let filename_bonus = if is_exact_filename {
                 base_score / 5 * 2 // 40% bonus for exact filename match
             } else if is_filename_match {
-                // 16% bonus for fuzzy filename match that landed in the filename region.
-                // For fallback matches (where the path match landed in a directory segment),
-                // scale the bonus by the quality of the filename match — a contiguous match
-                // like "rename" in "rename.ts" gets the full bonus, while a scattered
-                // subsequence like r-e-n-a-m-e in "generateSessionName.ts" gets much less.
+                // Scale the fallback bonus by the quality of the filename match.
                 let max_bonus = (base_score / 6).min(30);
                 if let Some(fm) = simd_filename_match {
                     let max_possible = main_needle_len as i32 * 16;
@@ -773,32 +861,28 @@ fn match_and_score_in_arena<'a>(
                 } else {
                     max_bonus
                 }
-            } else if !is_filename_match && (5..=11).contains(&fname_len) {
-                file.write_file_name_from_arena(arena, &mut fname_buf);
-                // 5% bonus for special file but not as much as file name to avoid situations
-                // when you have /user_service/server.rs and /user_service/server/mod.rs
-                if is_special_entry_point_file(&fname_buf) {
-                    has_special_filename_bonus = true;
-                    base_score * 5 / 100
-                } else {
-                    0
-                }
+            } else if check_special && is_special_entry_point_file(filename) {
+                has_special_filename_bonus = true;
+                base_score * 5 / 100
             } else {
                 0
             };
 
-            let current_file_penalty =
-                calculate_current_file_penalty(file, base_score / 4, context, arena);
+            let current_file_penalty = if WITH_CURRENT_FILE {
+                calculate_current_file_penalty(file, base_score / 4, context, arena)
+            } else {
+                0
+            };
             let combo_match_boost = {
-                let last_same_query_match = context.last_same_query_match.as_ref().filter(|m| {
-                    let file_path_str = m.file_path.to_string_lossy();
-                    let total_len = file.path.byte_len as usize;
-                    if file_path_str.len() < total_len {
-                        return false;
-                    }
-                    // Reuse dir_buf (already has capacity) for the full path
-                    file.write_relative_path_from_arena(arena, &mut dir_buf);
-                    file_path_str.ends_with(dir_buf.as_str())
+                let last_same_query_match = context.last_same_query_match.as_ref().filter(|_| {
+                    combo_path
+                        .as_ref()
+                        .and_then(|path| {
+                            path.len()
+                                .checked_sub(file.relative_path_len())
+                                .and_then(|start| path.get(start..))
+                        })
+                        .is_some_and(|suffix| file.relative_path_eq(arena, suffix))
                 });
 
                 match last_same_query_match {
@@ -811,19 +895,10 @@ fn match_and_score_in_arena<'a>(
                 }
             };
 
-            // Path alignment bonus: when the query looks like a file path,
-            // reward candidates whose path closely matches the typed query.
-            // Uses suffix overlap — bytes matching from the end. A full prefix
-            // match is just the 100% coverage case, so no separate branch needed.
-            let path_alignment_bonus = if query_contains_path_separator {
-                let rel_path = file.path.read_to_buf(arena, &mut path_buf);
-                let path_bytes = rel_path.as_bytes();
-                let common_suffix = main_needle
-                    .iter()
-                    .rev()
-                    .zip(path_bytes.iter().rev())
-                    .take_while(|(n, p): &(&u8, &u8)| n.eq_ignore_ascii_case(p))
-                    .count();
+            let path_alignment_bonus = if query_contains_path_separator && main_needle.len() > 10 {
+                let common_suffix = file
+                    .path
+                    .common_suffix_len_ignore_ascii_case(arena, main_needle);
 
                 let needle_len = main_needle.len();
                 if common_suffix > 10 && needle_len > 0 {
@@ -879,10 +954,88 @@ fn match_and_score_in_arena<'a>(
             };
 
             (file, score)
-        })
-        .collect();
+        };
 
-    results
+    let total_matched = path_matches.len();
+    let items_needed = if context.pagination.limit == 0 {
+        usize::MAX
+    } else {
+        context
+            .pagination
+            .offset
+            .saturating_add(context.pagination.limit)
+    };
+    let results = if total_matched >= PARALLEL_SCORING_MIN_MATCHES
+        && items_needed < SCORING_CHUNK_SIZE / 2
+    {
+        // Every global top-k result must belong to its chunk's top-k.
+        let score_chunk = |bufs: &mut ScoreBuffers, matches: &[neo_frizbee::Match]| {
+            let scores = matches.iter().map(|matched| score_match(bufs, matched));
+            if total_matched >= 16_384 && items_needed <= SCORING_CHUNK_SIZE / 8 {
+                return best_in_chunk(scores, items_needed);
+            }
+            let mut results: Vec<_> = scores.collect();
+            if results.len() > items_needed {
+                results.select_nth_unstable_by(items_needed - 1, |a, b| {
+                    compare_file_scores(a.0, a.1.total, b.0, b.1.total)
+                });
+                results.truncate(items_needed);
+            }
+            results
+        };
+        if context.max_threads > 1 {
+            SEARCH_THREAD_POOL.install(|| {
+                path_matches
+                    .par_chunks(SCORING_CHUNK_SIZE)
+                    .with_min_len((total_matched / SCORING_CHUNK_SIZE / context.max_threads).max(1))
+                    .map_init(ScoreBuffers::new, score_chunk)
+                    .flatten_iter()
+                    .collect()
+            })
+        } else {
+            let mut bufs = ScoreBuffers::new();
+            path_matches
+                .chunks(SCORING_CHUNK_SIZE)
+                .flat_map(|chunk| score_chunk(&mut bufs, chunk))
+                .collect()
+        }
+    } else if total_matched >= PARALLEL_SCORING_MIN_MATCHES && context.max_threads > 1 {
+        SEARCH_THREAD_POOL.install(|| {
+            path_matches
+                .par_iter()
+                .with_min_len((total_matched / context.max_threads).max(SCORING_CHUNK_SIZE))
+                .map_init(ScoreBuffers::new, score_match)
+                .collect()
+        })
+    } else {
+        let mut bufs = ScoreBuffers::new();
+        path_matches
+            .iter()
+            .map(|item| score_match(&mut bufs, item))
+            .collect()
+    };
+    (results, total_matched)
+}
+
+const PARALLEL_SCORING_MIN_MATCHES: usize = 8192;
+const SCORING_CHUNK_SIZE: usize = 4096;
+
+struct ScoreBuffers {
+    dir_buf: String,
+    fname_buf: String,
+    last_dir_penalty: Option<(u32, i32)>,
+    filename_matcher: Option<neo_frizbee::Matcher>,
+}
+
+impl ScoreBuffers {
+    fn new() -> Self {
+        Self {
+            dir_buf: String::with_capacity(64),
+            fname_buf: String::with_capacity(32),
+            last_dir_penalty: None,
+            filename_matcher: None,
+        }
+    }
 }
 
 fn is_special_entry_point_file(filename: &str) -> bool {
@@ -908,65 +1061,77 @@ fn is_special_entry_point_file(filename: &str) -> bool {
     )
 }
 
-fn score_filtered_by_frecency<'a>(
+fn frecency_total(file: &FileItem, context: &ScoringContext, arena: ArenaPtr) -> i32 {
+    frecency_score(file, context, arena).total
+}
+
+fn frecency_score(file: &FileItem, context: &ScoringContext, arena: ArenaPtr) -> Score {
+    let frecency_boost = file.access_frecency_score as i32
+        + (file.modification_frecency_score as i32).saturating_mul(4);
+
+    // Give modified/dirty files a boost even in frecency-only mode
+    let git_status_boost = if file.git_status.is_some_and(is_modified_status) {
+        frecency_boost * 15 / 100
+    } else {
+        0
+    };
+    let git_recency_boost = file.git_recency_score as i32;
+    let current_file_penalty = calculate_current_file_penalty(file, frecency_boost, context, arena);
+    let total = frecency_boost
+        .saturating_add(git_status_boost)
+        .saturating_add(git_recency_boost)
+        .saturating_add(current_file_penalty);
+
+    Score {
+        total,
+        base_score: 0,
+        filename_bonus: 0,
+        distance_penalty: 0,
+        special_filename_bonus: 0,
+        combo_match_boost: 0,
+        path_alignment_bonus: 0,
+        current_file_penalty,
+        frecency_boost,
+        git_status_boost,
+        git_recency_boost,
+        exact_match: false,
+        match_type: "frecency",
+    }
+}
+
+fn frecency_totals<'a>(
+    files: &FileItems<'a>,
+    context: &ScoringContext,
+    arena: ArenaPtr,
+    out: &mut Vec<(&'a FileItem, i32)>,
+) {
+    let total = |file: &'a FileItem| (file, frecency_total(file, context, arena));
+    match files {
+        // Small indexes cannot amortize Rayon scheduling for this cheap scoring pass.
+        FileItems::All(s) if s.len() >= 32_768 && context.max_threads > 1 => out.par_extend(
+            s.par_iter()
+                .with_min_len(4096)
+                .filter(|f| !f.is_deleted())
+                .map(total),
+        ),
+        FileItems::All(s) => out.extend(s.iter().filter(|f| !f.is_deleted()).map(total)),
+        FileItems::Filtered(v) => {
+            out.extend(v.iter().copied().filter(|f| !f.is_deleted()).map(total))
+        }
+    }
+}
+
+fn frecency_scores<'a>(
     files: &FileItems<'a>,
     context: &ScoringContext,
     arena: ArenaPtr,
 ) -> Vec<(&'a FileItem, Score)> {
-    let score_file = |file: &'a FileItem| {
-        let total_frecency_score = file.access_frecency_score as i32
-            + (file.modification_frecency_score as i32).saturating_mul(4);
-
-        // Give modified/dirty files a boost even in frecency-only mode
-        let git_status_boost = if file.git_status.is_some_and(is_modified_status) {
-            total_frecency_score * 15 / 100
-        } else {
-            0
-        };
-        let git_recency_boost = file.git_recency_score as i32;
-
-        let current_file_penalty =
-            calculate_current_file_penalty(file, total_frecency_score, context, arena);
-        let total = total_frecency_score
-            .saturating_add(git_status_boost)
-            .saturating_add(git_recency_boost)
-            .saturating_add(current_file_penalty);
-
-        let score = Score {
-            total,
-            base_score: 0,
-            filename_bonus: 0,
-            distance_penalty: 0,
-            special_filename_bonus: 0,
-            combo_match_boost: 0,
-            path_alignment_bonus: 0,
-            current_file_penalty,
-            frecency_boost: total_frecency_score,
-            git_status_boost,
-            git_recency_boost,
-            exact_match: false,
-            match_type: "frecency",
-        };
-
-        (file, score)
-    };
-
-    match files {
-        FileItems::All(s) => s
-            .par_iter()
-            .filter_map(|f| {
-                let live = !f.is_deleted();
-                live.then_some(score_file(f))
-            })
-            .collect(),
-        FileItems::Filtered(v) => v
-            .iter()
-            .filter_map(|f| {
-                let live = !f.is_deleted();
-                live.then_some(score_file(f))
-            })
-            .collect(),
-    }
+    let mut totals = Vec::new();
+    frecency_totals(files, context, arena, &mut totals);
+    totals
+        .into_iter()
+        .map(|(file, _)| (file, frecency_score(file, context, arena)))
+        .collect()
 }
 
 #[inline]
@@ -991,10 +1156,11 @@ fn calculate_current_file_penalty(
 /// Always returns results in descending order (best scores first).
 /// The UI layer handles rendering order based on prompt position.
 #[tracing::instrument(skip_all, level = tracing::Level::DEBUG)]
-fn sort_and_paginate<'a>(
-    mut results: Vec<(&'a FileItem, Score)>,
+fn sort_and_paginate<'a, S>(
+    mut results: Vec<(&'a FileItem, S)>,
     context: &ScoringContext,
-) -> (Vec<&'a FileItem>, Vec<Score>, usize) {
+    total: impl Fn(&S) -> i32,
+) -> (Vec<&'a FileItem>, Vec<S>, usize) {
     let total_matched = results.len();
 
     if total_matched == 0 {
@@ -1020,38 +1186,125 @@ fn sort_and_paginate<'a>(
     }
 
     let items_needed = offset.saturating_add(limit).min(total_matched);
+    let compare = |a: &(&FileItem, S), b: &(&FileItem, S)| {
+        compare_file_scores(a.0, total(&a.1), b.0, total(&b.1))
+    };
     // Use partial sort if we need less than half the results and dataset is large
-    let use_partial_sort = items_needed < total_matched / 2 && total_matched > 100;
-    // Always sort in descending order (best scores first)
-    if use_partial_sort {
-        // Partition at position (items_needed - 1) with descending comparator
-        // This puts the highest N needed items at the front
-        results.select_nth_unstable_by(items_needed - 1, |a, b| {
-            b.1.total
-                .cmp(&a.1.total)
-                .then_with(|| b.0.modified.cmp(&a.0.modified))
-        });
+    if items_needed < total_matched / 2 && total_matched > 100 {
+        results.select_nth_unstable_by(items_needed - 1, compare);
         results.truncate(items_needed);
     }
 
     // select nth does not sort the results, we have to sort accordingly anyway
-    sort_with_buffer(&mut results, |a, b| {
-        b.1.total
-            .cmp(&a.1.total)
-            .then_with(|| b.0.modified.cmp(&a.0.modified))
+    sort_with_buffer(&mut results, compare);
+
+    let (items, scores): (Vec<&FileItem>, Vec<S>) =
+        results.into_iter().skip(offset).take(limit).unzip();
+    (items, scores, total_matched)
+}
+
+fn match_path_range<F>(
+    needle: &str,
+    len: usize,
+    resolve: &F,
+    options: &neo_frizbee::Config,
+    max_threads: usize,
+) -> Vec<neo_frizbee::Match>
+where
+    F: Fn(u32, &mut [*const u8; MAX_PATH_CHUNKS]) -> Option<(usize, u16)> + Sync,
+{
+    assert!(
+        len <= u32::MAX as usize,
+        "too many paths for fuzzy matching"
+    );
+    let mut matcher = neo_frizbee::Matcher::new(needle, options);
+    if len <= 2000
+        || max_threads == 1
+        || !matches!(options.sort, neo_frizbee::SortStrategy::Unsorted)
+    {
+        return matcher.match_range_resolved(len, resolve);
+    }
+    let pool = &*SEARCH_THREAD_POOL;
+    let mut workers = pool.current_num_threads().min(len.div_ceil(2000));
+    if max_threads != 0 {
+        workers = workers.min(max_threads);
+    }
+    // Grouped paths can have very different match costs. Let workers claim more ranges as they finish.
+    let chunk_size = len.div_ceil(workers * 8).clamp(256, 2048);
+    let chunks = len.div_ceil(chunk_size);
+    let next = AtomicUsize::new(0);
+    let batches: Vec<_> = pool.install(|| {
+        (0..workers)
+            .into_par_iter()
+            .map(|_| {
+                let mut matcher = matcher.clone();
+                let mut matches = Vec::new();
+                loop {
+                    let chunk = next.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= chunks {
+                        break;
+                    }
+                    let start = chunk * chunk_size;
+                    let end = start.saturating_add(chunk_size).min(len);
+                    matcher.match_range_resolved_into(
+                        start as u32..end as u32,
+                        resolve,
+                        &mut matches,
+                    );
+                }
+                matches
+            })
+            .collect()
     });
 
-    // in the best scenario truncation happened in the select_nth step
-    if results.len() > limit {
-        let page_end = std::cmp::min(offset + limit, results.len());
-        let page_size = page_end - offset;
-
-        results.drain(0..offset);
-        results.truncate(page_size);
+    let mut batches = batches.into_iter();
+    let mut matches = batches.next().unwrap_or_default();
+    matches.reserve(batches.as_slice().iter().map(Vec::len).sum());
+    for batch in batches {
+        matches.extend(batch);
     }
+    matches
+}
 
-    let (items, scores): (Vec<&FileItem>, Vec<Score>) = results.into_iter().unzip();
-    (items, scores, total_matched)
+fn best_in_chunk<'a>(
+    scores: impl Iterator<Item = (&'a FileItem, Score)>,
+    keep: usize,
+) -> Vec<(&'a FileItem, Score)> {
+    let mut best = Vec::with_capacity(2 * keep);
+    let mut cutoff = None;
+    let compare = |a: &(&FileItem, Score), b: &(&FileItem, Score)| {
+        compare_file_scores(a.0, a.1.total, b.0, b.1.total)
+    };
+    for (file, score) in scores {
+        if cutoff.is_some_and(|(other, total)| {
+            !compare_file_scores(file, score.total, other, total).is_lt()
+        }) {
+            continue;
+        }
+        best.push((file, score));
+        if best.len() == 2 * keep {
+            let (_, worst, _) = best.select_nth_unstable_by(keep - 1, compare);
+            cutoff = Some((worst.0, worst.1.total));
+            best.truncate(keep);
+        }
+    }
+    if best.len() > keep {
+        best.select_nth_unstable_by(keep - 1, compare);
+        best.truncate(keep);
+    }
+    best
+}
+
+fn compare_file_scores(
+    a: &FileItem,
+    a_total: i32,
+    b: &FileItem,
+    b_total: i32,
+) -> std::cmp::Ordering {
+    b_total
+        .cmp(&a_total)
+        .then_with(|| b.modified.cmp(&a.modified))
+        .then_with(|| std::ptr::from_ref(a).cmp(&std::ptr::from_ref(b)))
 }
 
 #[cfg(test)]
@@ -1059,6 +1312,617 @@ mod tests {
     use super::*;
     use crate::types::PaginationArgs;
     use fff_query_parser::QueryParser;
+
+    #[test]
+    fn fuzzy_ranges_use_the_search_pool_above_the_serial_cutoff() {
+        let options = neo_frizbee::Config {
+            sort: neo_frizbee::SortStrategy::Unsorted,
+            ..Default::default()
+        };
+        let caller = std::thread::current().id();
+        for (len, threads, pooled) in [
+            (2000, 4, false),
+            (2001, 4, true),
+            (32_768, 1, false),
+            (32_768, 4, true),
+        ] {
+            let resolve = |index: u32, buf: &mut [*const u8; MAX_PATH_CHUNKS]| {
+                if pooled {
+                    assert!(SEARCH_THREAD_POOL.current_thread_index().is_some());
+                } else {
+                    assert_eq!(std::thread::current().id(), caller);
+                }
+                buf[0] = b"src/lib.rs      ".as_ptr();
+                (!index.is_multiple_of(3)).then_some((1, 10))
+            };
+            let mut indices: Vec<_> = match_path_range("lib", len, &resolve, &options, threads)
+                .into_iter()
+                .map(|m| m.index)
+                .collect();
+            indices.sort_unstable();
+            assert!(
+                indices
+                    .into_iter()
+                    .eq((0..len as u32).filter(|i| !i.is_multiple_of(3)))
+            );
+        }
+    }
+
+    #[test]
+    fn longer_second_part_preserves_matches_and_first_part_positions() {
+        let paths: Vec<_> = [
+            "src/controller.rs",
+            "src/contrller.rs",
+            "test/src.rs",
+            "日本語/controller.tsx",
+            "src/utils.rs",
+            "src/controller/controller.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut files: Vec<_> = paths
+            .iter()
+            .map(|path| FileItem::new_raw(path.rfind('/').unwrap() as u16 + 1, 0, 0, None, false))
+            .collect();
+        let (store, strings) =
+            crate::simd_path::build_chunked_path_store_from_strings(&paths, &files);
+        for (file, path) in files.iter_mut().zip(strings) {
+            file.set_path(path);
+        }
+        let arena = store.as_arena_ptr();
+        let working = FileItems::All(&files);
+        for parts in [
+            ["src", "controller"],
+            ["rs", "contrller"],
+            ["rs", "日本語"],
+            ["no", "absent"],
+            ["src", "src/controller.rs"],
+        ] {
+            for max_typos in [0, 2, 4] {
+                let options = neo_frizbee::Config {
+                    max_typos: Some(max_typos),
+                    sort: neo_frizbee::SortStrategy::Unsorted,
+                    ..Default::default()
+                };
+                let first = match_fuzzy_parts(&parts[..1], &working, &options, 1, arena);
+                let mut second_options = options;
+                second_options.max_typos = Some(max_typos.min(parts[1].len() as u16));
+                let second = match_fuzzy_parts(&parts[1..], &working, &second_options, 1, arena);
+                let mut expected: Vec<_> = first
+                    .iter()
+                    .filter_map(|a| {
+                        let b = second.iter().find(|b| b.index == a.index)?;
+                        Some((
+                            a.index,
+                            ((a.score as u32 + b.score as u32) / 2) as u16,
+                            a.end_col,
+                            a.exact && b.exact,
+                        ))
+                    })
+                    .collect();
+                let mut actual: Vec<_> = match_fuzzy_parts(&parts, &working, &options, 4, arena)
+                    .iter()
+                    .map(|m| (m.index, m.score, m.end_col, m.exact))
+                    .collect();
+                expected.sort_unstable();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{parts:?}, typos={max_typos}");
+            }
+        }
+    }
+
+    #[test]
+    fn fuzzy_parallel_and_sequential_scores_match() {
+        let paths: Vec<_> = (0..36_000)
+            .map(|index| {
+                format!(
+                    "src/components/group_{}/controller_é_{index}.tsx",
+                    index / 100
+                )
+            })
+            .collect();
+        let mut files: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let mut file = FileItem::new_raw(
+                    path.rfind('/').unwrap() as u16 + 1,
+                    0,
+                    index as u64,
+                    Some(crate::git::Status::WT_MODIFIED),
+                    false,
+                );
+                file.parent_dir_index = (index / 100) as u32;
+                file.access_frecency_score = (index % 97) as i16;
+                file.modification_frecency_score = (index % 29) as i16;
+                file.git_recency_score = (index % 13) as i16;
+                file.set_deleted(index % 97 == 0);
+                file
+            })
+            .collect();
+        let (store, strings) =
+            crate::simd_path::build_chunked_path_store_from_strings(&paths, &files);
+        for (file, path) in files.iter_mut().zip(strings) {
+            file.set_path(path);
+        }
+        let arena = store.as_arena_ptr();
+        let parser = QueryParser::default();
+        for text in [
+            "mo",
+            "controller",
+            "src controller",
+            "group_0/controller_é_1.tsx",
+            "*.tsx",
+        ] {
+            let query = parser.parse(text);
+            for current_file in [None, Some(paths[1].as_str())] {
+                let mut context = ScoringContext {
+                    query: &query,
+                    max_threads: 4,
+                    max_typos: 2,
+                    project_path: None,
+                    current_file,
+                    last_same_query_match: None,
+                    combo_boost_score_multiplier: 100,
+                    min_combo_count: 3,
+                    pagination: PaginationArgs {
+                        offset: 0,
+                        limit: 0,
+                    },
+                };
+                let (mut parallel, parallel_total) =
+                    match_and_score_in_arena(&files, &context, arena);
+                context.max_threads = 1;
+                let (mut sequential, sequential_total) =
+                    match_and_score_in_arena(&files, &context, arena);
+                parallel.sort_unstable_by_key(|(file, _)| file.modified);
+                sequential.sort_unstable_by_key(|(file, _)| file.modified);
+                assert_eq!(parallel_total, sequential_total);
+                assert_eq!(parallel.len(), sequential.len(), "{text}");
+                for ((a, a_score), (b, b_score)) in parallel.iter().zip(&sequential) {
+                    assert!(std::ptr::eq(*a, *b));
+                    assert_eq!(format!("{a_score:?}"), format!("{b_score:?}"), "{text}");
+                }
+                context.pagination = PaginationArgs {
+                    offset: 37,
+                    limit: 50,
+                };
+                let (sequential_items, sequential_scores, expected_count) =
+                    sort_and_paginate(sequential, &context, |score| score.total);
+                context.max_threads = 4;
+                let (parallel_items, parallel_scores, count) =
+                    fuzzy_match_and_score_files(&files, &context, files.len() / 2, arena, arena);
+                assert_eq!(count, expected_count);
+                assert_eq!(
+                    parallel_items
+                        .iter()
+                        .map(|f| f.modified)
+                        .collect::<Vec<_>>(),
+                    sequential_items
+                        .iter()
+                        .map(|f| f.modified)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    format!("{parallel_scores:?}"),
+                    format!("{sequential_scores:?}")
+                );
+                if text != "controller" {
+                    continue;
+                }
+                context.pagination = PaginationArgs {
+                    offset: 0,
+                    limit: 0,
+                };
+                let (all_items, all_scores, all_total) =
+                    sort_and_paginate(parallel, &context, |score| score.total);
+                assert_eq!(all_total, parallel_total);
+                let cases = [
+                    (0, 1, 1),
+                    (0, 1, 4),
+                    (49, 50, 1),
+                    (49, 50, 4),
+                    (0, usize::MAX, 4),
+                    (usize::MAX, 50, 4),
+                ];
+                for (offset, limit, max_threads) in cases {
+                    context.pagination = PaginationArgs { offset, limit };
+                    context.max_threads = max_threads;
+                    let expected_items: Vec<_> =
+                        all_items.iter().skip(offset).take(limit).collect();
+                    let expected_scores: Vec<_> =
+                        all_scores.iter().skip(offset).take(limit).collect();
+                    let (items, scores, total) = fuzzy_match_and_score_files(
+                        &files,
+                        &context,
+                        files.len() / 3,
+                        arena,
+                        arena,
+                    );
+                    assert_eq!(
+                        total, parallel_total,
+                        "{text}, offset={offset}, limit={limit}"
+                    );
+                    assert_eq!(items.len(), expected_items.len());
+                    assert!(
+                        items
+                            .iter()
+                            .zip(&expected_items)
+                            .all(|(a, b)| std::ptr::eq(*a, **b))
+                    );
+                    assert_eq!(format!("{scores:?}"), format!("{expected_scores:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frecency_parallel_and_sequential_scores_match() {
+        let files: Vec<_> = (0..132_000)
+            .map(|index| {
+                let mut file =
+                    FileItem::new_raw(0, 0, index, Some(crate::git::Status::WT_MODIFIED), false);
+                file.access_frecency_score = (index % 97) as i16;
+                file.modification_frecency_score = (index % 29) as i16;
+                file.git_recency_score = (index % 13) as i16;
+                file.set_deleted(index % 7 == 0);
+                file
+            })
+            .collect();
+        let parser = QueryParser::default();
+        let query = parser.parse("");
+        let mut context = ScoringContext {
+            query: &query,
+            max_threads: 4,
+            max_typos: 0,
+            project_path: None,
+            current_file: None,
+            last_same_query_match: None,
+            combo_boost_score_multiplier: 0,
+            min_combo_count: 0,
+            pagination: PaginationArgs {
+                offset: 0,
+                limit: 50,
+            },
+        };
+        for count in [0, 1, 1000, 132_000] {
+            let items = FileItems::All(&files[..count]);
+            context.max_threads = 4;
+            let parallel = frecency_scores(&items, &context, ArenaPtr::null());
+            context.max_threads = 1;
+            let sequential = frecency_scores(&items, &context, ArenaPtr::null());
+            assert_eq!(parallel.len(), count - count.div_ceil(7));
+            assert_eq!(parallel.len(), sequential.len());
+            for ((a, a_score), (b, b_score)) in parallel.iter().zip(&sequential) {
+                assert!(std::ptr::eq(*a, *b));
+                assert!(!a.is_deleted());
+                assert_eq!(a_score.total, b_score.total);
+                assert_eq!(a_score.frecency_boost, b_score.frecency_boost);
+                assert_eq!(a_score.git_status_boost, b_score.git_status_boost);
+                assert_eq!(a_score.git_recency_boost, b_score.git_recency_boost);
+            }
+
+            // Keyed ranking must produce the same page as ranking full scores.
+            context.max_threads = 4;
+            let (expected_items, expected_scores, expected_total) =
+                sort_and_paginate(parallel, &context, |score| score.total);
+            let (items, scores, total) = rank_by_frecency(
+                &files[..count],
+                &context,
+                count / 2,
+                ArenaPtr::null(),
+                ArenaPtr::null(),
+            );
+            assert_eq!(total, expected_total);
+            assert_eq!(items.len(), expected_items.len());
+            for ((a, a_score), (b, b_score)) in items
+                .iter()
+                .zip(&scores)
+                .zip(expected_items.iter().zip(&expected_scores))
+            {
+                assert!(std::ptr::eq(*a, *b));
+                assert_eq!(a_score.total, b_score.total);
+                assert_eq!(a_score.match_type, "frecency");
+            }
+        }
+    }
+
+    #[test]
+    fn frecency_fast_path_matches_full_sort() {
+        let paths: Vec<_> = (0..140_000)
+            .map(|index| format!("src/group_{}/file_{index}.rs", index / 100))
+            .collect();
+        let mut files: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let mut file = FileItem::new_raw(
+                    path.rfind('/').unwrap() as u16 + 1,
+                    0,
+                    index as u64,
+                    Some(crate::git::Status::WT_MODIFIED),
+                    false,
+                );
+                file.access_frecency_score = (index % 97) as i16;
+                file.modification_frecency_score = (index % 29) as i16;
+                file.git_recency_score = (index % 13) as i16;
+                // The tail leaves chunks with fewer live files than any tested page.
+                file.set_deleted(index % 11 == 0 || (index >= 138_000 && index % 50 != 0));
+                file
+            })
+            .collect();
+        let (store, strings) =
+            crate::simd_path::build_chunked_path_store_from_strings(&paths, &files);
+        for (file, path) in files.iter_mut().zip(strings) {
+            file.set_path(path);
+        }
+        let arena = store.as_arena_ptr();
+        let parser = QueryParser::default();
+        let query = parser.parse("");
+        let base_count = files.len() / 2;
+        let pages = [
+            (0, 1),
+            (30, 50),
+            (78, 50),
+            (127, 1),
+            (1, 128),
+            (100, 29),
+            (0, 129),
+        ];
+        for current_file in [None, Some(paths[3].as_str())] {
+            for (offset, limit) in pages {
+                for max_threads in [1, 4] {
+                    let context = ScoringContext {
+                        query: &query,
+                        max_threads,
+                        max_typos: 0,
+                        project_path: None,
+                        current_file,
+                        last_same_query_match: None,
+                        combo_boost_score_multiplier: 0,
+                        min_combo_count: 0,
+                        pagination: PaginationArgs { offset, limit },
+                    };
+                    let mut full = Vec::new();
+                    for slice in [&files[base_count..], &files[..base_count]] {
+                        full.extend(frecency_scores(&FileItems::All(slice), &context, arena));
+                    }
+                    let (expected_items, expected_scores, expected_total) =
+                        sort_and_paginate(full, &context, |score| score.total);
+                    let (items, scores, total) =
+                        rank_by_frecency(&files, &context, base_count, arena, arena);
+                    let case = format!("{current_file:?}, {offset}+{limit}, threads={max_threads}");
+                    assert_eq!(total, expected_total, "{case}");
+                    assert_eq!(items.len(), expected_items.len(), "{case}");
+                    assert!(
+                        items
+                            .iter()
+                            .zip(&expected_items)
+                            .all(|(a, b)| std::ptr::eq(*a, *b)),
+                        "{case}"
+                    );
+                    assert_eq!(
+                        format!("{scores:?}"),
+                        format!("{expected_scores:?}"),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pagination_matches_full_ranking() {
+        let files: Vec<_> = (0..257)
+            .map(|i| FileItem::new_raw(0, 0, i as u64, None, false))
+            .collect();
+        let dirs: Vec<_> = (0..257)
+            .map(|_| DirItem::new(crate::simd_path::ChunkedString::empty(), 0))
+            .collect();
+        let parser = QueryParser::default();
+        let query = parser.parse("");
+        for count in [0, 1, 3, 100, 101, 257] {
+            let results: Vec<_> = files[..count]
+                .iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    (
+                        file,
+                        Score {
+                            total: (index * 73 % 257) as i32,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let mut expected = results.clone();
+            expected.sort_by(|a, b| {
+                b.1.total
+                    .cmp(&a.1.total)
+                    .then_with(|| b.0.modified.cmp(&a.0.modified))
+            });
+            for offset in [0, 1, count / 2, count, usize::MAX] {
+                for limit in [0, 1, 2, 50, count, usize::MAX] {
+                    let context = ScoringContext {
+                        query: &query,
+                        max_threads: 1,
+                        max_typos: 0,
+                        project_path: None,
+                        current_file: None,
+                        last_same_query_match: None,
+                        combo_boost_score_multiplier: 0,
+                        min_combo_count: 0,
+                        pagination: PaginationArgs { offset, limit },
+                    };
+                    let expected_page: Vec<_> = expected
+                        .iter()
+                        .skip(offset)
+                        .take(if limit == 0 { count } else { limit })
+                        .map(|(_, score)| score.total)
+                        .collect();
+                    let (items, scores, total) =
+                        sort_and_paginate(results.clone(), &context, |s| s.total);
+                    assert_eq!(total, count);
+                    assert_eq!(items.len(), expected_page.len());
+                    assert_eq!(
+                        scores.iter().map(|score| score.total).collect::<Vec<_>>(),
+                        expected_page
+                    );
+                    let dir_results = results
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (_, score))| (&dirs[index], score.clone()))
+                        .collect();
+                    let (items, scores, total) = sort_and_paginate_dirs(dir_results, &context);
+                    assert_eq!(total, count);
+                    assert_eq!(items.len(), expected_page.len());
+                    assert_eq!(
+                        scores.iter().map(|score| score.total).collect::<Vec<_>>(),
+                        expected_page
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tied_scores_paginate_deterministically() {
+        let paths: Vec<_> = (0..16_386)
+            .map(|index| format!("src/controller/{index:05}/contrller.rs"))
+            .collect();
+        let mut files: Vec<_> = paths
+            .iter()
+            .map(|path| FileItem::new_raw(path.rfind('/').unwrap() as u16 + 1, 0, 1, None, false))
+            .collect();
+        let (store, strings) =
+            crate::simd_path::build_chunked_path_store_from_strings(&paths, &files);
+        for (file, path) in files.iter_mut().zip(strings) {
+            file.set_path(path);
+        }
+        let arena = store.as_arena_ptr();
+        let parser = QueryParser::default();
+        let query = parser.parse("");
+        let page = |shuffle: usize, offset: usize| {
+            let mut results: Vec<_> = files.iter().map(|file| (file, Score::default())).collect();
+            results.rotate_left(shuffle);
+            results.reverse();
+            let context = ScoringContext {
+                query: &query,
+                max_threads: 1,
+                max_typos: 0,
+                project_path: None,
+                current_file: None,
+                last_same_query_match: None,
+                combo_boost_score_multiplier: 0,
+                min_combo_count: 0,
+                pagination: PaginationArgs { offset, limit: 8 },
+            };
+            let best = best_in_chunk(results.into_iter(), offset + 8);
+            sort_and_paginate(best, &context, |s| s.total).0
+        };
+        for offset in [0, 8, 16] {
+            let expected: Vec<_> = files[offset..offset + 8].iter().collect();
+            for shuffle in [0, 7, 1500, 2999] {
+                let actual = page(shuffle, offset);
+                assert_eq!(actual.len(), expected.len());
+                assert!(
+                    actual
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| std::ptr::eq(*a, *b)),
+                    "offset={offset} shuffle={shuffle}"
+                );
+            }
+        }
+
+        let query = parser.parse("controller");
+        let mut context = ScoringContext {
+            query: &query,
+            max_threads: 1,
+            max_typos: 2,
+            project_path: None,
+            current_file: None,
+            last_same_query_match: None,
+            combo_boost_score_multiplier: 0,
+            min_combo_count: 0,
+            pagination: PaginationArgs {
+                offset: 0,
+                limit: 0,
+            },
+        };
+        let path_matches = match_fuzzy_parts(
+            &["controller"],
+            &FileItems::All(&files),
+            &neo_frizbee::Config {
+                max_typos: Some(context.max_typos),
+                sort: neo_frizbee::SortStrategy::Unsorted,
+                scoring: Scoring {
+                    capitalization_bonus: 0,
+                    matching_case_bonus: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            context.max_threads,
+            arena,
+        );
+        assert_eq!(path_matches.len(), files.len());
+        assert!(path_matches.iter().all(|matched| {
+            (matched.end_col as usize)
+                < files[matched.index as usize].filename_offset_in_relative_path()
+        }));
+        let (expected, expected_scores, total) =
+            fuzzy_match_and_score_files(&files, &context, files.len() / 2, arena, arena);
+        assert_eq!(total, files.len());
+        assert!(
+            expected_scores.iter().all(|score| {
+                score.total == expected_scores[0].total
+                    && score.filename_bonus > 0
+                    && !score.exact_match
+                    && score.match_type == "fuzzy_filename"
+            }),
+            "first scores: {:?}",
+            &expected_scores[..3]
+        );
+        for offset in [0, 49, 500] {
+            context.pagination = PaginationArgs { offset, limit: 50 };
+            for max_threads in [1, 4] {
+                context.max_threads = max_threads;
+                let (items, scores, matched) =
+                    fuzzy_match_and_score_files(&files, &context, files.len() / 2, arena, arena);
+                assert_eq!(matched, total);
+                assert_eq!(items.len(), 50);
+                assert!(
+                    items
+                        .iter()
+                        .zip(&expected[offset..offset + 50])
+                        .all(|(a, b)| std::ptr::eq(*a, *b))
+                );
+                assert_eq!(
+                    format!("{scores:?}"),
+                    format!("{:?}", &expected_scores[offset..offset + 50])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_offsets_reuses_storage() {
+        let mut ranges: SmallVec<[(u32, u32); 4]> = smallvec::smallvec![
+            (20, 25),
+            (2, 6),
+            (0, 3),
+            (6, 10),
+            (11, 11),
+            (24, 30),
+            (40, 45),
+        ];
+        let storage = ranges.as_mut_ptr();
+        let merged = merge_byte_offsets(ranges);
+        assert_eq!(merged.as_slice(), &[(0, 10), (20, 30), (40, 45)]);
+        assert_eq!(merged.as_ptr(), storage);
+    }
 
     fn make_test_files(specs: &[(&str, i32, u64)]) -> (Vec<(FileItem, Score)>, ArenaPtr) {
         let path_strings: Vec<String> = specs.iter().map(|(p, _, _)| p.to_string()).collect();
@@ -1146,7 +2010,7 @@ mod tests {
         };
 
         // Test with full sort - returns all results sorted descending
-        let (items, scores, total) = sort_and_paginate(results.clone(), &context);
+        let (items, scores, total) = sort_and_paginate(results.clone(), &context, |s| s.total);
 
         // Should return all 10 items sorted by score descending
         assert_eq!(total, 10);
@@ -1196,7 +2060,7 @@ mod tests {
             },
         };
 
-        let (items, scores, _) = sort_and_paginate(results, &context);
+        let (items, scores, _) = sort_and_paginate(results, &context, |s| s.total);
 
         // Should return all 5 items sorted: 200(9000), 200(1000), 100(8000), 100(5000), 100(3000)
         assert_eq!(scores.len(), 5);
@@ -1246,7 +2110,7 @@ mod tests {
         };
 
         // Returns all results sorted descending
-        let (items, scores, _) = sort_and_paginate(results, &context);
+        let (items, scores, _) = sort_and_paginate(results, &context, |s| s.total);
 
         assert_eq!(scores.len(), 3);
         assert_eq!(scores[0].total, 200);
@@ -1263,6 +2127,67 @@ mod filename_bonus_tests {
     use super::*;
     use crate::types::PaginationArgs;
     use fff_query_parser::QueryParser;
+
+    #[test]
+    fn page_highlights_use_each_files_arena() {
+        let base_path = "src/ui_controller.rs";
+        let overflow_path = "other/test_controller.rs";
+        let (base, base_arena) = make_files(&[base_path]);
+        let (overflow, overflow_arena) = make_files(&[overflow_path]);
+        overflow[0].set_overflow(true);
+        let parser = QueryParser::default();
+        let query = parser.parse("controller");
+        let ranges = fuzzy_match_byte_offsets_for_page(
+            &query,
+            &[&base[0], &overflow[0]],
+            0,
+            base_arena,
+            overflow_arena,
+        );
+        for (path, ranges) in [base_path, overflow_path].into_iter().zip(ranges) {
+            let start = path.find("controller").unwrap() as u32;
+            assert_eq!(ranges.as_slice(), &[(start, start + 10)]);
+        }
+    }
+
+    #[test]
+    fn distance_scoring_handles_repeated_and_unknown_parents() {
+        let paths = [
+            "src/widgets/file_a.rs",
+            "src/widgets/file_b.rs",
+            "src/file_c.rs",
+            "tests/file_d.rs",
+        ];
+        let (mut files, arena) = make_files(&paths);
+        files[0].parent_dir_index = 0;
+        files[1].parent_dir_index = 0;
+        let parser = QueryParser::default();
+        let query = parser.parse("file");
+        let current_file = Some("src/widgets/current.rs");
+        let context = ScoringContext {
+            query: &query,
+            current_file,
+            max_threads: 1,
+            max_typos: 0,
+            project_path: None,
+            last_same_query_match: None,
+            combo_boost_score_multiplier: 0,
+            min_combo_count: 0,
+            pagination: PaginationArgs {
+                offset: 0,
+                limit: 50,
+            },
+        };
+        let (results, _) = match_and_score_in_arena(&files, &context, arena);
+        assert_eq!(results.len(), files.len());
+        for (file, score) in results {
+            assert_eq!(
+                score.distance_penalty,
+                crate::path_utils::calculate_distance_penalty(current_file, &file.dir_str(arena))
+            );
+        }
+    }
+
     fn make_files(paths: &[&str]) -> (Vec<FileItem>, ArenaPtr) {
         let path_strings: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
         let items: Vec<FileItem> = paths
@@ -1749,8 +2674,8 @@ mod constraint_only_query_tests {
         for (i, file) in files.iter_mut().enumerate() {
             file.set_path(strings[i].clone());
         }
-        files[0].git_status = Some(git2::Status::WT_MODIFIED);
-        files[1].git_status = Some(git2::Status::CURRENT);
+        files[0].git_status = Some(crate::git::Status::WT_MODIFIED);
+        files[1].git_status = Some(crate::git::Status::CURRENT);
         std::mem::forget(store);
 
         let parser = QueryParser::default();
@@ -1800,8 +2725,8 @@ mod constraint_only_query_tests {
         for (i, file) in files.iter_mut().enumerate() {
             file.set_path(strings[i].clone());
         }
-        files[0].git_status = Some(git2::Status::WT_MODIFIED);
-        files[1].git_status = Some(git2::Status::CURRENT);
+        files[0].git_status = Some(crate::git::Status::WT_MODIFIED);
+        files[1].git_status = Some(crate::git::Status::CURRENT);
         std::mem::forget(store);
 
         let parser = QueryParser::default();

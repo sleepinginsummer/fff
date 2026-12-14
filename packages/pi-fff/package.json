@@ -41,8 +41,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ff-labs/fff-bun": "0.11.0",
-    "@ff-labs/fff-node": "0.11.0"
+    "@ff-labs/fff-bun": "0.11.1-nightly.405c75a",
+    "@ff-labs/fff-node": "0.11.1-nightly.405c75a"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -3,7 +3,7 @@
 #ifndef FFF_C_H
 #define FFF_C_H
 
-/* Generated with cbindgen:0.29.2 */
+/* Generated with cbindgen:0.29.4 */
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -12,7 +12,7 @@
 /**
  * Current used version of [`FffCreateOptions`].
  */
-#define FFF_CREATE_OPTIONS_VERSION 2
+#define FFF_CREATE_OPTIONS_VERSION 3
 
 /**
  * Current version of [`FffWatchOptions`].
@@ -65,10 +65,7 @@ typedef struct FffResult {
 } FffResult;
 
 /**
- * Options for `fff_create_instance_with`.
- *
- * Versioned struct: the layout is stable across releases, new fields are
- * only appended.
+ * Append-only options for `fff_create_instance_with`.
  */
 typedef struct FffCreateOptions {
   /**
@@ -139,6 +136,18 @@ typedef struct FffCreateOptions {
    * external loop protection cyclic symlinks can wedge the watcher.
    */
   bool follow_symlinks;
+  /**
+   * Additional newline-separated `.gitignore` rules. NULL for none. Requires zlob.
+   */
+  const char *extra_ignore;
+  /**
+   * Skip Git integration and Git ignore rules. Requires zlob.
+   */
+  bool disable_git;
+  /**
+   * Skip rules from `.ignore` files. Requires zlob.
+   */
+  bool disable_ignore_files;
 } FffCreateOptions;
 
 /**
@@ -472,13 +481,12 @@ typedef struct FffWatchOptions {
 /**
  * Create a new file finder instance (legacy 8-arg positional signature).
  *
- * @deprecated Use [`fff_create_instance_with`] (or [`fff_create_instance_with_value`]
- * for FFI bindings). The `use_unsafe_no_lock` parameter is ignored.
+ * @deprecated Use [`fff_create_instance_with`]. The `use_unsafe_no_lock` parameter is ignored.
  *
  * ## Safety
  * See `fff_create_instance_with`.
  */
-__attribute__((deprecated("Use fff_create_instance_with (by pointer) or fff_create_instance_with_value (by value) with FffCreateOptions instead. The struct evolves without ABI breaks.")))
+__attribute__((deprecated("Use fff_create_instance_with with a pointer to FffCreateOptions instead.")))
 struct FffResult *fff_create_instance(const char *base_path,
                                       const char *frecency_db_path,
                                       const char *history_db_path,
@@ -491,13 +499,12 @@ struct FffResult *fff_create_instance(const char *base_path,
 /**
  * Create a new file finder instance (legacy 13-arg positional signature).
  *
- * @deprecated Use [`fff_create_instance_with`] (or [`fff_create_instance_with_value`]
- * for FFI bindings). The `use_unsafe_no_lock` parameter is ignored.
+ * @deprecated Use [`fff_create_instance_with`]. The `use_unsafe_no_lock` parameter is ignored.
  *
  * ## Safety
  * See `fff_create_instance_with`.
  */
-__attribute__((deprecated("Use fff_create_instance_with (by pointer) or fff_create_instance_with_value (by value) with FffCreateOptions instead. The struct evolves without ABI breaks.")))
+__attribute__((deprecated("Use fff_create_instance_with with a pointer to FffCreateOptions instead.")))
 struct FffResult *fff_create_instance2(const char *base_path,
                                        const char *frecency_db_path,
                                        const char *history_db_path,
@@ -513,32 +520,13 @@ struct FffResult *fff_create_instance2(const char *base_path,
                                        uint64_t cache_budget_max_file_size);
 
 /**
- * Create a new file finder instance from a versioned [`FffCreateOptions`] struct.
+ * Create a file finder from versioned options. `base_path` is required.
  *
- * Populate the struct, set `version` to [`FFF_CREATE_OPTIONS_VERSION`], pass by
- * pointer. New fields are only appended; older `version` values keep working.
- * FFI bindings needing struct-by-value should use [`fff_create_instance_with_value`].
- *
- * `opts.base_path` is required (non-NULL, non-empty). Zero `cache_budget_*`
- * values are auto-computed from repo size after the initial scan.
- *
- * ## Safety
- * * `opts` must be a valid pointer to an `FffCreateOptions` whose `version`
- *   is in the range `1..=FFF_CREATE_OPTIONS_VERSION`.
- * * All string pointers inside `opts` must be valid null-terminated UTF-8
- *   or NULL.
+ * # Safety
+ * Pass a pointer to initialized fields through the version specified in `opts.version`.
+ * String pointers must be NUL-terminated UTF-8 or NULL.
  */
 struct FffResult *fff_create_instance_with(const struct FffCreateOptions *opts);
-
-/**
- * [`fff_create_instance_with`] adapter taking [`FffCreateOptions`] **by value**,
- * for FFI libraries that pass native structs by value (e.g. Node's `ffi-rs`).
- *
- * ## Safety
- * All `*const c_char` fields inside `opts` must be valid null-terminated
- * UTF-8 or NULL. The struct itself is consumed by value.
- */
-struct FffResult *fff_create_instance_with_value(struct FffCreateOptions opts);
 
 /**
  * Destroy a file finder instance and free all its resources.
@@ -629,7 +617,8 @@ struct FffResult *fff_search_mixed(void *fff_handle,
  * 0 = plain text (SIMD), 1 = regex, 2 = fuzzy. Zero picks the default:
  * `max_file_size` 10 MB, `page_limit` 50, `max_matches_per_file` and
  * `time_budget_ms` unlimited. `smart_case` is case-insensitive for
- * all-lowercase queries; `classify_definitions` tags code definitions.
+ * all-lowercase queries. `classify_definitions`: 0 = off, 1 = classify,
+ * 2 = definition_only, 3 = usage_only.
  *
  * ## Safety
  * * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
@@ -646,7 +635,7 @@ struct FffResult *fff_live_grep(void *fff_handle,
                                 uint64_t time_budget_ms,
                                 uint32_t before_context,
                                 uint32_t after_context,
-                                bool classify_definitions);
+                                uint8_t classify_definitions);
 
 /**
  * [`fff_live_grep`] plus `enforce_time_budget`: when true the budget also bounds
@@ -667,7 +656,7 @@ struct FffResult *fff_live_grep_ex(void *fff_handle,
                                    bool enforce_time_budget,
                                    uint32_t before_context,
                                    uint32_t after_context,
-                                   bool classify_definitions);
+                                   uint8_t classify_definitions);
 
 /**
  * Multi-pattern OR search (SIMD Aho-Corasick): lines matching ANY pattern.
@@ -691,7 +680,7 @@ struct FffResult *fff_multi_grep(void *fff_handle,
                                  uint64_t time_budget_ms,
                                  uint32_t before_context,
                                  uint32_t after_context,
-                                 bool classify_definitions);
+                                 uint8_t classify_definitions);
 
 /**
  * [`fff_multi_grep`] plus `enforce_time_budget`, as in [`fff_live_grep_ex`].
@@ -711,7 +700,7 @@ struct FffResult *fff_multi_grep_ex(void *fff_handle,
                                     bool enforce_time_budget,
                                     uint32_t before_context,
                                     uint32_t after_context,
-                                    bool classify_definitions);
+                                    uint8_t classify_definitions);
 
 /**
  * Trigger a rescan of the file index.
@@ -1239,6 +1228,94 @@ bool fff_grep_match_get_is_definition(const struct FffGrepMatch *m);
 bool fff_grep_match_get_is_binary(const struct FffGrepMatch *m);
 
 /**
+ * Final combined score used for ranking. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_total(const struct FffScore *s);
+
+/**
+ * Raw fuzzy match score before bonuses and penalties. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_base_score(const struct FffScore *s);
+
+/**
+ * Bonus for matching the file name rather than only the path. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_filename_bonus(const struct FffScore *s);
+
+/**
+ * Bonus for special file names (e.g. `README`, `main.rs`). Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_special_filename_bonus(const struct FffScore *s);
+
+/**
+ * Boost from the frecency database. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_frecency_boost(const struct FffScore *s);
+
+/**
+ * Penalty based on directory distance from the current file. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_distance_penalty(const struct FffScore *s);
+
+/**
+ * Penalty applied to the currently open file. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_current_file_penalty(const struct FffScore *s);
+
+/**
+ * Boost when several scoring signals agree. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_combo_match_boost(const struct FffScore *s);
+
+/**
+ * Bonus for query segments aligning with path segments. Returns `0` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+int32_t fff_score_get_path_alignment_bonus(const struct FffScore *s);
+
+/**
+ * `true` if the query matched the file name or directory exactly; `false` if `s` is null.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+bool fff_score_get_exact_match(const struct FffScore *s);
+
+/**
+ * Match type label (e.g. `"exact_filename"`, `"fuzzy_path"`); null if `s` is null. Do not free.
+ *
+ * ## Safety
+ * `s` must be a valid `FffScore` pointer or null.
+ */
+const char *fff_score_get_match_type(const struct FffScore *s);
+
+/**
  * Number of items in the result; `0` if `r` is null.
  *
  * ## Safety
@@ -1419,5 +1496,10 @@ uint8_t fff_watch_events_get_kind(const struct FffWatchEventBatch *batch, uint32
  * `batch` must be a pointer produced by this library, or null (no-op).
  */
 void fff_free_watch_events(struct FffWatchEventBatch *batch);
+
+/* Source adapter for the current struct. The exported by-value symbol uses the original ABI. */
+static inline struct FffResult *fff_create_instance_with_value(struct FffCreateOptions opts) {
+  return fff_create_instance_with(&opts);
+}
 
 #endif  /* FFF_C_H */

@@ -45,6 +45,12 @@ export function err<T>(error: string): Result<T> {
 export interface InitOptions {
   /** Base directory to index (required) */
   basePath: string;
+  /** Extra `.gitignore` rules relative to `basePath`. Use `!pattern` to re-include paths. Requires a zlob build. */
+  extraIgnore?: readonly string[];
+  /** Disable Git integration and Git ignore rules for this index. Requires a zlob build. */
+  disableGit?: boolean;
+  /** Skip rules from `.ignore` files. Requires a zlob build. */
+  disableIgnoreFiles?: boolean;
   /** Path to frecency database (optional, omit to skip frecency initialization) */
   frecencyDbPath?: string;
   /** Path to query history database (optional, omit to skip query tracker initialization) */
@@ -179,6 +185,8 @@ export interface Score {
   currentFilePenalty: number;
   /** Boost from query history combo matching */
   comboMatchBoost: number;
+  /** Bonus for query segments aligning with path segments */
+  pathAlignmentBonus: number;
   /** Whether this was an exact match */
   exactMatch: boolean;
   /** Type of match: 'fuzzy', 'exact', 'prefix', etc. */
@@ -392,6 +400,8 @@ export interface HealthCheck {
  */
 export type GrepMode = "plain" | "regex" | "fuzzy";
 
+export type DefinitionMode = "off" | "classify" | "definition_only" | "usage_only";
+
 /**
  * Opaque pagination cursor for grep results.
  * Pass this to `GrepOptions.cursor` to fetch the next page.
@@ -447,12 +457,9 @@ export interface GrepOptions {
   afterContext?: number;
   /** Maximum matches to return in this page across all files (default: 50) */
   pageSize?: number;
-  /**
-   * When true, classify each match line as a code definition (struct/fn/class/...)
-   * and expose it via `GrepMatch.isDefinition`. Let callers re-rank defs first
-   * without a TS-side regex port. (default: false)
-   */
-  classifyDefinitions?: boolean;
+  /** Select matching definitions/usages, or classify all matches. Defaults to "off".
+   * Legacy booleans map false to "off" and true to "classify". Keep the same mode with a cursor. */
+  classifyDefinitions?: DefinitionMode | boolean;
 }
 
 /**
@@ -493,7 +500,7 @@ export interface GrepMatch {
   contextBefore?: string[];
   /** Lines after the match (context). Empty array when context is 0. */
   contextAfter?: string[];
-  /** Whether this line is a code definition (only populated when `classifyDefinitions: true`). */
+  /** Whether the query matches a declared name. Available when classification is enabled. */
   isDefinition?: boolean;
 }
 
@@ -558,11 +565,9 @@ export interface MultiGrepOptions {
   afterContext?: number;
   /** Maximum matches to return in this page across all files (default: 50) */
   pageSize?: number;
-  /**
-   * When true, classify each match line as a code definition (struct/fn/class/...)
-   * and expose it via `GrepMatch.isDefinition`. (default: false)
-   */
-  classifyDefinitions?: boolean;
+  /** Select matching definitions/usages, or classify all matches. Defaults to "off".
+   * Legacy booleans map false to "off" and true to "classify". Keep the same mode with a cursor. */
+  classifyDefinitions?: DefinitionMode | boolean;
 }
 
 /**
@@ -664,4 +669,25 @@ export interface FileFinderApi {
 
   /** Health/diagnostics information for this instance. */
   healthCheck(testPath?: string): Result<HealthCheck>;
+}
+
+/** @internal Convert the public mode to the C integer argument. */
+export function definitionModeToInt(
+  mode: DefinitionMode | boolean | undefined,
+): number | undefined {
+  switch (mode) {
+    case undefined:
+    case false:
+    case "off":
+      return 0;
+    case true:
+    case "classify":
+      return 1;
+    case "definition_only":
+      return 2;
+    case "usage_only":
+      return 3;
+    default:
+      return undefined;
+  }
 }

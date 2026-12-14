@@ -16,7 +16,7 @@ try {
     Array.from({ length: 60 }, (_, i) =>
       writeFile(
         path.join(cwd, `sample-${String(i).padStart(2, "0")}.ts`),
-        `export const needle${i} = "native_token";\n`,
+        `export function needle${i}() { return "native_token"; }\nneedle${i}();\n`,
       ),
     ),
   );
@@ -75,6 +75,27 @@ try {
     cursor: grepCursor,
   });
   assert.ok(next.details.totalMatched > 0);
+  // 真实子进程必须按声明过滤，并让普通匹配的续页保留回退阶段。
+  const defs = await run(batch[0], "ffgrep", {
+    pattern: "needle42",
+    definitions_only: true,
+  });
+  assert.match(defs.content[0].text, /export function needle42/);
+  assert.doesNotMatch(defs.content[0].text, /needle42\(\);|No matching definitions/);
+  const fallback = await run(batch[0], "ffgrep", {
+    pattern: "native_token",
+    definitions_only: true,
+    limit: 5,
+  });
+  assert.match(fallback.content[0].text, /Showing other matches/);
+  const cursor = fallback.content[0].text.match(/cursor="([^"]+)"/)[1];
+  const more = await run(batch[0], "ffgrep", { pattern: "native_token", cursor });
+  assert.match(more.content[0].text, /native_token/);
+  await assert.rejects(
+    run(batch[0], "fff-multi-grep", { patterns: ["native_token"], cursor }),
+    /cursor expired/,
+  );
+  console.log("真实原生库: 声明过滤、回退分页和跨工具游标隔离 ✓");
   const multi = await run(batch[0], "fff-multi-grep", {
     patterns: ["native_token"],
     limit: 5,
@@ -149,7 +170,7 @@ try {
   console.log(
     "真实原生库: fffind/ffgrep/multi-grep、双类分页、跨会话拒绝游标、关闭租约后其余会话继续搜索 ✓",
   );
-  globalThis.__piFffProcessV1.close();
+  globalThis.__piFffProcessV2.close();
   assert.equal(
     (await run(batch[1], "fffind", { pattern: "sample" })).details.totalMatched,
     60,
@@ -158,6 +179,6 @@ try {
 } finally {
   for (const session of sessions)
     await session.events.get("session_shutdown")({}, session.ctx);
-  globalThis.__piFffProcessV1?.close();
+  globalThis.__piFffProcessV2?.close();
   await rm(root, { recursive: true, force: true });
 }
