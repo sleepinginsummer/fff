@@ -1,10 +1,3 @@
-/**
- * pi-fff: FFF-powered file search extension for pi
- *
- * Overrides built-in `find` and `grep` tools with FFF and adds FFF-backed
- * @-mention autocomplete suggestions to the interactive editor.
- */
-
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -25,14 +18,15 @@ import type {
   MixedItem,
   SearchResult,
 } from "@ff-labs/fff-node";
-import { Type, type TSchema } from "@sinclair/typebox";
+import { Type, type Static, type TSchema } from "@sinclair/typebox";
 import { AuxFinderPool, routePathConstraint } from "./aux-finders";
 import { type FffMode, loadConfig, VALID_MODES } from "./config";
 import { FilePickerFactory } from "./file-picker";
 import type { AsyncFinder } from "./finder-process";
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { isFsRoot, isHomeDir, resolveDbPaths } from "./paths";
-import { buildQuery } from "./query";
+import { buildQuery, normalizeExcludes, normalizePathConstraint } from "./query";
 
 export { SCAN_TIMEOUT_MS } from "./sdk";
 
@@ -68,9 +62,9 @@ interface ToolNames {
 }
 
 const FFF_TOOL_NAMES: ToolNames = {
-  grep: "ffgrep",
-  find: "fffind",
-  multiGrep: "fff-multi-grep",
+  grep: "grep_ff",
+  find: "find_ff",
+  multiGrep: "multi_grep_ff",
 };
 const OVERRIDE_TOOL_NAMES: ToolNames = {
   grep: "grep",
@@ -106,11 +100,10 @@ interface ToolGrepCursor {
   mode?: GrepMode;
   query?: string;
   suggestion?: { query: string; pattern: string; mode: GrepMode };
+  auxRoot?: string;
 }
 
-// Find pagination uses a page-index cursor: native `fileSearch` takes
-// pageIndex/pageSize, so the cursor is just the next page index paired with
-// the query+limit that produced it. Stored tokens are opaque IDs to the agent.
+// 对外保留页码，向原生库发请求时再换算成文件偏移量。
 interface FindCursor {
   query: string;
   finder: AsyncFinder;
@@ -161,87 +154,136 @@ export function fffFileAnnotation(item: {
   return "";
 }
 
-// DO NOT ATTEMPT TO RESORT OUTPUT HERE IT ONLY CONFUSES MODELS
-function formatGrepOutput(result: GrepResult): string {
-  if (result.items.length === 0) return "No matches found";
+const grepFileSchema = Type.Object({
+  path: Type.String(),
+  matchLines: Type.Array(Type.Number()),
+  lines: Type.Array(Type.Object({
+    line: Type.Number(),
+    text: Type.String(),
+    anchor: Type.Optional(Type.String()),
+  })),
+});
+const grepOutputSchema = Type.Object({
+  ok: Type.Literal(true),
+  kind: Type.Literal("grep"),
+  text: Type.String(),
+  matches: Type.Number(),
+  files: Type.Number(),
+  results: Type.Array(grepFileSchema),
+  cursor: Type.Optional(Type.String()),
+});
+type GrepFile = Static<typeof grepFileSchema>;
+type ServeSearchAnchors = (
+  ctx: ExtensionContext,
+  files: GrepFile[],
+  signal?: AbortSignal,
+) => Promise<string | undefined>;
 
-  // Build file-grouped output in the order files first appear in the result.
-  // This preserves native frecency ordering across files without re-sorting.
-  const lines: string[] = [];
-  let currentFile = "";
-
+async function formatGrepOutput(
+  result: GrepResult,
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+  auxRoot?: string,
+) {
+  // 保持原生文件排名和定义优先顺序，重叠的上下文只登记、展示一次。
+  const groups = new Map<string, {
+    file: GrepFile;
+    rows: Map<number, GrepFile["lines"][number]>;
+    annotation: string;
+  }>();
   for (const match of result.items) {
-    if (match.relativePath !== currentFile) {
-      if (lines.length > 0) lines.push("");
-      currentFile = match.relativePath;
-      lines.push(`${currentFile}${fffFileAnnotation(match)}`);
+    const path = auxRoot ? resolve(auxRoot, match.relativePath) : match.relativePath;
+    let group = groups.get(path);
+    if (!group) {
+      group = { file: { path, matchLines: [], lines: [] }, rows: new Map(), annotation: fffFileAnnotation(match) };
+      groups.set(path, group);
     }
-
-    match.contextBefore?.forEach((line: string, i: number) => {
-      const lineNum = match.lineNumber - match.contextBefore!.length + i;
-      lines.push(` ${lineNum}- ${truncateLine(line)}`);
+    const { rows, file } = group;
+    const before = match.contextBefore ?? [];
+    const after = match.contextAfter ?? [];
+    const at = match.lineNumber;
+    before.forEach((text, i) => {
+      const line = at - before.length + i;
+      if (!rows.has(line)) rows.set(line, { line, text });
     });
-
-    lines.push(` ${match.lineNumber}: ${truncateLine(match.lineContent)}`);
-
-    match.contextAfter?.forEach((line: string, i: number) => {
-      const lineNum = match.lineNumber + 1 + i;
-      lines.push(` ${lineNum}- ${truncateLine(line)}`);
+    rows.set(at, { line: at, text: match.lineContent });
+    file.matchLines.push(at);
+    after.forEach((text, i) => {
+      const line = at + 1 + i;
+      if (!rows.has(line)) rows.set(line, { line, text });
     });
   }
 
-  return lines.join("\n");
-}
+  const results = Array.from(groups.values(), ({ file, rows }) => {
+    file.lines = [...rows.values()];
+    return file;
+  });
+  if (!results.length) return { output: "No matches found", results };
 
-// Weak-match threshold is derived from the query length, matching the
-// scoring formula in crates/fff-core/src/score.rs: a perfect match scores
-// `len * 16`, so we treat anything below 50% of that as scattered fuzzy noise.
-// When the top score is weak, trim output to a small sample instead of dumping
-// the full limit worth of noise into the agent's context.
-const FIND_WEAK_SAMPLE_SIZE = 5;
-
-function weakScoreThreshold(pattern: string): number {
-  const perfect = pattern.length * 12;
-  return Math.floor((perfect * 50) / 100);
-}
-
-interface FormattedFind {
-  output: string;
-  weak: boolean;
-  shownCount: number;
-}
-
-function formatFindOutput(
-  result: SearchResult,
-  limit: number,
-  pattern: string,
-): FormattedFind {
-  if (result.items.length === 0) {
-    return {
-      output: "No files found matching pattern",
-      weak: false,
-      shownCount: 0,
-    };
+  // Pi 的事件总线同步提供当前会话的处理函数，异步核对必须在工具返回前完成。
+  let serve: ServeSearchAnchors | undefined;
+  pi.events?.emit("pi-hashline-edit-pro:search-anchors:v1", (fn: ServeSearchAnchors) => {
+    serve = fn;
+  });
+  const notice = await serve?.(ctx, results, signal);
+  const lines: string[] = [];
+  let unverified = false;
+  for (const { file, annotation } of groups.values()) {
+    if (lines.length) lines.push("");
+    lines.push(`=== ${file.path} ===`);
+    if (annotation) lines.push(annotation);
+    const hits = new Set(file.matchLines);
+    for (const row of file.lines) {
+      const prefix = ` ${row.line}${hits.has(row.line) ? ":" : "-"}`;
+      if (row.anchor) {
+        lines.push(`${prefix}│ ${row.anchor}│${row.text}`);
+      } else {
+        unverified = true;
+        row.text = truncateLine(row.text);
+        lines.push(`${prefix} ${row.text}`);
+      }
+    }
   }
+  if (serve && unverified) lines.push("[Rows without anchors need a fresh read before editing.]");
+  if (notice) lines.push(notice);
+  return { output: lines.join("\n"), results };
+}
 
-  // NO CUSTOM SORTING — trust native frecency order from the engine.
-  const reordered = result.items.map((item) => ({ item }));
-
-  // Peek at the top native score to decide whether results are scattered
-  // fuzzy noise (query length-scaled threshold from score.rs).
-  const topScore = result.scores[0]?.total ?? 0;
-  const weak = topScore < weakScoreThreshold(pattern);
-  const effective = weak ? Math.min(FIND_WEAK_SAMPLE_SIZE, limit) : limit;
-  const shown = reordered.slice(0, effective);
-
+function grepResponse(
+  text: string,
+  details: { totalMatched: number; totalFiles: number; patterns?: string[] },
+  results: GrepFile[] = [],
+  cursor?: string,
+) {
   return {
-    output: shown
-      .map((p) => `${p.item.relativePath}${fffFileAnnotation(p.item)}`)
-      .join("\n"),
-    weak,
-    shownCount: shown.length,
+    content: [{ type: "text" as const, text }],
+    details,
+    structuredContent: {
+      ok: true as const,
+      kind: "grep" as const,
+      text,
+      matches: details.totalMatched,
+      files: results.length,
+      results,
+      ...(cursor ? { cursor } : {}),
+    },
   };
 }
+
+const FIND_WEAK_SAMPLE_SIZE = 5;
+const findOutputSchema = Type.Object({
+  ok: Type.Literal(true),
+  kind: Type.Literal("find"),
+  text: Type.String(),
+  matches: Type.Number(),
+  weak: Type.Boolean(),
+  results: Type.Array(Type.Object({
+    path: Type.String(),
+    gitStatus: Type.Optional(Type.String()),
+  })),
+  cursor: Type.Optional(Type.String()),
+});
 
 // ---------------------------------------------------------------------------
 // Mention autocomplete helpers
@@ -599,13 +641,14 @@ export default function fffExtension(pi: ExtensionAPI) {
     pathParam: string | undefined,
     pattern: string,
     exclude: string | string[] | undefined,
+    makeQuery = buildQuery,
   ): Promise<{ finder: AsyncFinder; query: string; root: string } | null> {
     const route = routePathConstraint(pathParam, activeCwd);
     if (!route) return null;
     if (!auxPool) throw new Error("FFF auxiliary finder pool is not initialized");
     // Exact root: a broader cached finder may have excluded the target subtree (#711).
     const aux = await auxPool.acquire(route.root, { exact: true });
-    const query = buildQuery(route.suffix || undefined, pattern, exclude, aux.root);
+    const query = makeQuery(route.suffix || undefined, pattern, exclude, aux.root);
     return { finder: aux.finder, query, root: aux.root };
   }
 
@@ -693,8 +736,7 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   const pendingTools: (() => string)[] = [];
   const registeredToolNames = new Set<string>();
-  // A renderer is attached to a concrete registered name. Keep that name outside
-  // row state so old fffgrep rows retain their title after mode changes to override.
+  // 历史调用保留注册时的名称，切换 override 后仍显示原来的标题。
   const renderToolNames = new WeakMap<object, string>();
   let toolsRegistered = false;
 
@@ -714,6 +756,7 @@ export default function fffExtension(pi: ExtensionAPI) {
       ...tool,
       name: resolvedName,
       label: resolvedName,
+      annotations: { readOnlyHint: true },
       promptGuidelines: promptGuidelines?.(toolNames),
       renderCall: renderCall
         ? (args, theme, context) => {
@@ -818,7 +861,8 @@ export default function fffExtension(pi: ExtensionAPI) {
     // FFF-named tools are ours alone, so they are always safe to drop. Override
     // names collide with pi's builtins and are only stale once this session ran
     // in override mode, which is the sole way we could have activated them.
-    const staleNames = toolNameList(FFF_TOOL_NAMES);
+    // /reload 可能带回旧版工具名，保留用户原来启用的 grep 和 find。
+    const staleNames = [...toolNameList(FFF_TOOL_NAMES), "ffgrep", "fffind", "fff-multi-grep"];
     let usedOverride = currentMode === "override";
 
     // Restore persisted mode before registering tools so a saved override
@@ -1041,19 +1085,21 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   queueTool(() => toolNames.grep, {
-    description: `Grep file contents. Smart-case, auto-detects regex vs literal, git-aware. Results are ranked by frecency (most-accessed files first); matches within a file stay in source order. Default limit ${DEFAULT_GREP_LIMIT}.`,
-    promptSnippet: "Grep contents",
+    description: `Use first for code search, definitions, references and edits. Prefer this indexed search over ripgrep for exploration. Set definitions_only: true to locate a declaration. With hashline, hits (line:│ anchor│text) and context (line-│ anchor│text) can be edited directly. Smart case, automatic regex detection, git-aware ranking. Default limit ${DEFAULT_GREP_LIMIT}.`,
+    promptSnippet: "First choice for code search, definitions and references. Reuse returned hashline anchors for edits.",
     promptGuidelines: (names) => [
-      `${names.grep}: prefer bare identifiers as patterns. Literal queries are most efficient.`,
-      `${names.grep}: use definitions_only: true to try declarations, exact matches, fuzzy declarations, then fuzzy matches. Exact stages finish before fallback; fuzzy stages have a two-second budget. Empty stages advance with a notice.`,
-      `${names.grep}: if all stages find nothing, the tool suggests files from a broader search while preserving exclusions. Suggestions are not declaration results.`,
-      `${names.grep}: keep module words in path, e.g. '**/*billing*client*/**'. Use exclude for noise ('test/,*.min.js').`,
-      `${names.grep}: caseSensitive: true when you need exact case (smart-case otherwise).`,
-      `${names.grep}: returned source lines verify declaration locations. Do not re-read identical lines; read more only for additional context. Ranking includes recency, not semantic relevance.`,
+      names.grep === "grep"
+        ? "grep: search code with a bare identifier. Use definitions_only: true for declarations."
+        : `${names.grep}: prefer ${names.grep} over grep for code search, references and locating edits. Use grep for forced literal matching, strict ripgrep semantics or when the index is unavailable.`,
+      `${names.grep}: search a bare identifier with definitions_only: true for declarations. Fallbacks are labeled in order — exact references, fuzzy declarations, fuzzy matches. File suggestions alone are unverified.`,
+      `${names.grep}: use the five-letter anchor on a hit or context row directly with replace, replace_match, insert, copy or move. Only read again for missing anchors or additional context.`,
+      `${names.grep}: in codemode use results[].matchLines and results[].lines[] (line, text, optional anchor). Pass cursor to continue. Redacted results may be text only.`,
+      `${names.grep}: narrow with path ('src/**') or exclude ('test/,*.min.js'). Use caseSensitive: true for exact case. Ranking reflects recent and frequent access.`,
     ],
     parameters: grepSchema,
+    outputSchema: grepOutputSchema,
 
-    async execute(_toolCallId, params, signal) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
       const pattern = params.pattern;
@@ -1103,15 +1149,10 @@ export default function fffExtension(pi: ExtensionAPI) {
         );
 
       if (isWildcardOnly) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Pattern '${params.pattern}' matches everything — grep needs a concrete substring or identifier. Example: \`pattern: 'MyClass'\` or \`pattern: 'export function'\`.`,
-            },
-          ],
-          details: { totalMatched: 0, totalFiles: 0 },
-        };
+        return grepResponse(
+          `Pattern '${params.pattern}' matches everything — ${toolNames.grep} needs a concrete substring or identifier. Example: \`pattern: 'MyClass'\` or \`pattern: 'export function'\`.`,
+          { totalMatched: 0, totalFiles: 0 },
+        );
       }
 
       // caseSensitive override flips smartCase off; omitting it keeps smart-case
@@ -1202,7 +1243,6 @@ export default function fffExtension(pi: ExtensionAPI) {
         }
       }
 
-      let output = formatGrepOutput(result);
       if (
         suggestion &&
         !foundMatches &&
@@ -1211,18 +1251,19 @@ export default function fffExtension(pi: ExtensionAPI) {
       ) {
         const suggested = await suggestOtherFiles(picker, suggestion, query, smartCase, signal);
         if (suggested) {
-          return {
-            content: [{ type: "text", text: suggested }],
-            details: { totalMatched: 0, totalFiles: result.totalFiles },
-          };
+          return grepResponse(suggested, { totalMatched: 0, totalFiles: result.totalFiles });
         }
       }
+      const auxRoot = resumed?.auxRoot ?? aux?.root;
+      const formatted = await formatGrepOutput(result, pi, ctx, signal, auxRoot);
+      let output = formatted.output;
+      let cursor: string | undefined;
       const notices: string[] = [];
       if (result.regexFallbackError) {
         notices.push(`Invalid regex: ${result.regexFallbackError}, used literal match`);
       }
       if (result.nextCursor) {
-        const cursor = storeCursor({
+        cursor = storeCursor({
           cursor: result.nextCursor,
           finder: picker,
           tool: "grep",
@@ -1231,6 +1272,7 @@ export default function fffExtension(pi: ExtensionAPI) {
           mode,
           query,
           suggestion,
+          auxRoot,
         });
         notices.push(`Continue with cursor="${cursor}"`);
       }
@@ -1245,13 +1287,12 @@ export default function fffExtension(pi: ExtensionAPI) {
         if (notice) output = `[${notice}]\n${output}`;
       }
 
-      return {
-        content: [{ type: "text", text: output }],
-        details: {
-          totalMatched: result.totalMatched,
-          totalFiles: result.totalFiles,
-        },
-      };
+      return grepResponse(
+        output,
+        { totalMatched: result.totalMatched, totalFiles: result.totalFiles },
+        formatted.results,
+        cursor,
+      );
     },
 
     renderCall(args, theme, context) {
@@ -1280,13 +1321,11 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   const findSchema = Type.Object({
     pattern: Type.String({
-      description:
-        "Fuzzy filename search and glob search. Frecency-ranked, git-aware. Multi-word = narrower (AND) not bound to order, use for multi word related concept search. Prefer this over ls/find/bash as the first exploration step whenever the user names a concept, feature, or symbol — it surfaces the relevant files in one call. Only use ls/read on a directory when you specifically need the alphabetical layout of an unknown repo, or when a concept search returned nothing.",
+      description: 'One or two fuzzy path terms, a glob like "**/package.json", or "" to list files under path.',
     }),
     path: Type.Optional(
       Type.String({
-        description:
-          "Path constraint. Directory prefix (src/ or src/foo/), bare filename with extension (main.rs), or glob (*.ts, src/**/*.cc, {src,lib}/**). Applied to the full repo-relative path. Absolute, ~/, and ../ paths outside the workspace are also supported and searched with a separate index.",
+        description: "Restrict to a directory (src/), filename (main.ts), repo-relative file or glob. For another workspace use an absolute path, ~/ or ../.",
       }),
     ),
     exclude: Type.Optional(
@@ -1306,91 +1345,81 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   queueTool(() => toolNames.find, {
-    description: `Fuzzy path search and glob search. Matches against the whole repo-relative path, not just the filename. Frecency-ranked, git-aware. Multi-word = narrower (AND). Default limit ${DEFAULT_FIND_LIMIT}.`,
-    promptSnippet: "Find files by path or glob",
+    description: `Use first to locate files by name, directory or glob. Searches indexed paths with Git and recent-use ranking. Use "**/name.ts" for an exact filename or "src/**/*.ts" for a subtree. Pass returned paths directly to read or content search. Default limit ${DEFAULT_FIND_LIMIT}.`,
+    promptSnippet: "First choice for finding files by name, directory or glob. Reuse paths with read or content search.",
     promptGuidelines: (names) => [
-      `${names.find}: matches the WHOLE path, not just the filename — \`profile\` hits \`chrome/browser/profiles/x.cc\` too.`,
-      `${names.find}: keep queries to 1-2 terms; extra words narrow.`,
-      `${names.find}: use for paths, not content. Use ${names.grep} for content.`,
-      `${names.find}: for exact path matches use a glob in \`path\` — e.g. path: '**/profile.h' for exact filename, or path: 'src/**/profile.h' scoped to a subtree. Bare patterns are fuzzy.`,
-      `${names.find}: to list everything inside a directory, pass path: 'dir/**' with an empty or wildcard pattern instead of using pattern alone.`,
-      `${names.find}: use exclude: 'test/,*.min.js' to cut noise in large repos.`,
+      names.find === "find"
+        ? "find: use first to locate files by path or glob."
+        : `${names.find}: prefer ${names.find} over find, ls or shell scans to locate files. Use ${names.grep} first for symbols, definitions and references.`,
+      `${names.find}: one or two terms match the whole path fuzzily. Use pattern: "**/index.ts" for exact filenames, or pattern: "", path: "src/" to list a directory recursively. Narrow with exclude: "test/,*.min.js".`,
+      `${names.find}: in codemode use results[].path directly with read or ${names.grep}. Outside paths are absolute. Repeat pattern with cursor for the next page. Redacted results may be text only.`,
     ],
     parameters: findSchema,
+    outputSchema: findOutputSchema,
 
     async execute(_toolCallId, params, signal) {
       if (signal?.aborted) throw new Error("Operation aborted");
 
-      // if resumed we use the same picker as before
+      // 续页只使用原查询、索引和页长，防止切换目录或跳过结果。
       const resumed = params.cursor ? getFindCursor(params.cursor) : undefined;
       if (params.cursor && !resumed)
         throw new Error("FFF cursor expired; start a new search");
       const aux = resumed
         ? null
-        : await resolveFinderForPath(params.path, params.pattern, params.exclude);
-      const picker =
-        resumed?.finder ?? (aux ? aux.finder : await ensureFinder(activeCwd));
+        : await resolveFinderForPath(params.path, params.pattern, params.exclude, buildFindQuery);
+      const picker = resumed?.finder ?? aux?.finder ?? (await ensureFinder(activeCwd));
       if (picker.isDestroyed) throw new Error("FFF cursor expired; start a new search");
-      const effectiveLimit = resumed
-        ? resumed.pageSize
-        : Math.max(1, params.limit ?? DEFAULT_FIND_LIMIT);
-
-      const query = resumed
-        ? resumed.query
-        : aux && "query" in aux
-          ? (aux as { query: string }).query
-          : buildQuery(params.path, params.pattern, params.exclude, activeCwd);
-
-      const pattern = resumed ? resumed.pattern : params.pattern;
+      const effectiveLimit = resumed?.pageSize ?? Math.max(1, Math.floor(params.limit ?? DEFAULT_FIND_LIMIT));
+      const pattern = resumed?.pattern ?? params.pattern;
+      const query = resumed?.query ?? aux?.query ?? buildFindQuery(params.path, pattern, params.exclude, activeCwd);
       const pageIndex = resumed?.nextPageIndex ?? 0;
       const auxRoot = resumed?.auxRoot ?? aux?.root;
 
+      // fff-node 0.12.1 把 pageIndex 原样传给 fff_search 的 offset（crates/fff-c/src/lib.rs）。
+      const offset = pageIndex * effectiveLimit;
       const searchResult = await picker.fileSearch(query, {
-        pageIndex,
+        pageIndex: offset,
         pageSize: effectiveLimit,
       });
       if (!searchResult.ok) throw new Error(searchResult.error);
 
+      if (signal?.aborted) throw new Error("Operation aborted");
       const result = searchResult.value;
-      const formatted = formatFindOutput(result, effectiveLimit, pattern);
-      let output = formatted.output;
-
-      // Infer hasMore: native fileSearch fills pageSize when more results
-      // exist, so if we got a full page AND totalMatched exceeds what we've
-      // shown so far there's another page to fetch.
-      const shownSoFar = pageIndex * effectiveLimit + result.items.length;
-      const hasMore =
-        result.items.length >= effectiveLimit && result.totalMatched > shownSoFar;
-
+      const weak = isWeakFind(result, pattern);
+      // 只有首屏未指定数量时才缩小弱匹配样本。后续偏移量必须按实际展示的页长算。
+      const pageSize = !resumed && weak && params.limit === undefined
+        ? FIND_WEAK_SAMPLE_SIZE
+        : effectiveLimit;
+      const shown = result.items.slice(0, pageSize);
+      const results = shown.map(({ relativePath, gitStatus }) => ({
+        path: auxRoot ? resolve(auxRoot, relativePath) : relativePath,
+        gitStatus,
+      }));
+      const remaining = result.totalMatched - offset - shown.length;
       const notices: string[] = [];
-      if (formatted.weak && formatted.shownCount > 0)
-        notices.push(
-          `Query "${pattern}" produced only weak scattered fuzzy matches. Output capped at ${formatted.shownCount}/${result.totalMatched}.`,
-        );
-
-      if (!formatted.weak && hasMore) {
-        const remaining = result.totalMatched - shownSoFar;
-        const cursorId = storeFindCursor({
-          finder: picker,
-          query,
-          pattern,
-          pageSize: effectiveLimit,
-          nextPageIndex: pageIndex + 1,
-          auxRoot,
+      if (weak) notices.push("Weak fuzzy matches. Try fewer terms or a filename glob.");
+      let cursor: string | undefined;
+      if (shown.length === pageSize && remaining > 0) {
+        cursor = storeFindCursor({
+          finder: picker, query, pattern, pageSize, nextPageIndex: pageIndex + 1, auxRoot,
         });
-        notices.push(
-          `${remaining} more match${remaining === 1 ? "" : "es"} available. cursor="${cursorId}" to continue`,
-        );
+        notices.push(`${remaining} more match${remaining === 1 ? "" : "es"} available. cursor="${cursor}" to continue`);
       }
 
-      if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
+      let text = results.map(({ path }, i) => path + fffFileAnnotation(shown[i])).join("\n")
+        || "No files found matching pattern";
+      if (notices.length) text += `\n\n[${notices.join(" ")}]`;
       return {
-        content: [{ type: "text", text: output }],
+        content: [{ type: "text", text }],
         details: {
           totalMatched: result.totalMatched,
           totalFiles: result.totalFiles,
           pageIndex,
-          hasMore,
+          hasMore: Boolean(cursor),
+        },
+        structuredContent: {
+          ok: true, kind: "find", text, matches: result.totalMatched, weak, results,
+          ...(cursor ? { cursor } : {}),
         },
       };
     },
@@ -1452,8 +1481,9 @@ export default function fffExtension(pi: ExtensionAPI) {
         `${names.multiGrep}: use definitions_only: true to find declarations; if none are found, the tool returns other matches with a notice.`,
       ],
       parameters: multiGrepSchema,
+      outputSchema: grepOutputSchema,
 
-      async execute(_toolCallId, params, signal) {
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         if (signal?.aborted) throw new Error("Operation aborted");
         if (!params.patterns?.length)
           throw new Error("patterns array must have at least 1 element");
@@ -1508,13 +1538,15 @@ export default function fffExtension(pi: ExtensionAPI) {
           stage = "references";
         }
         if (stage === "definitions") result.items = exactDefinitionsFirst(result.items);
-        let output = formatGrepOutput(result);
+        const formatted = await formatGrepOutput(result, pi, ctx, signal);
+        let output = formatted.output;
+        let cursor: string | undefined;
 
         const notices: string[] = [];
         if (result.items.length >= effectiveLimit)
           notices.push(`${effectiveLimit}+ matches (refine patterns)`);
         if (result.nextCursor) {
-          const cursor = storeCursor({
+          cursor = storeCursor({
             cursor: result.nextCursor,
             finder: f,
             tool: "multi",
@@ -1533,14 +1565,12 @@ export default function fffExtension(pi: ExtensionAPI) {
           output = `[${notice}]\n${output}`;
         }
 
-        return {
-          content: [{ type: "text", text: output }],
-          details: {
-            totalMatched: result.totalMatched,
-            totalFiles: result.totalFiles,
-            patterns: params.patterns,
-          },
-        };
+        return grepResponse(
+          output,
+          { totalMatched: result.totalMatched, totalFiles: result.totalFiles, patterns: params.patterns },
+          formatted.results,
+          cursor,
+        );
       },
 
       renderCall(args, theme, context) {
@@ -1804,4 +1834,25 @@ function isWordByte(byte: number | undefined): boolean {
   return (
     byte === 0x5f || (byte >= 0x30 && byte <= 0x39) || (lower >= 0x61 && lower <= 0x7a)
   );
+}
+
+function buildFindQuery(
+  path: string | undefined,
+  pattern: string,
+  exclude?: string | string[],
+  cwd?: string,
+): string {
+  // fileSearch 会把单独的目录、文件名也当成模糊词。用 glob 固定 path 的范围，保留 pattern 的模糊语义。
+  let scope = path && normalizePathConstraint(path, cwd);
+  if (scope && !/[*?[{]/.test(scope)) {
+    scope = scope.endsWith("/") ? `${scope}**` : `{${scope}}`;
+  }
+  return [scope, ...normalizeExcludes(exclude, cwd), pattern].filter(Boolean).join(" ");
+}
+
+function isWeakFind(result: SearchResult, pattern: string): boolean {
+  // 纯 glob 的匹配分只代表访问热度，零分也可能是精确命中。
+  const top = result.scores[0];
+  return Boolean(top && !top.exactMatch && top.matchType.startsWith("fuzzy")
+    && top.total < pattern.length * 6);
 }

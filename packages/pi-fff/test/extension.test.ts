@@ -305,10 +305,10 @@ describe("pi-fff global config", () => {
     const toolNames = setup.pi.registerTool.mock.calls.map(([tool]) => tool.name);
 
     expect(toolNames).toEqual(
-      expect.arrayContaining(["ffgrep", "fffind", "grep", "find"]),
+      expect.arrayContaining(["grep_ff", "find_ff", "grep", "find"]),
     );
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
-      expect.not.arrayContaining(["ffgrep", "fffind"]),
+      expect.not.arrayContaining(["grep_ff", "find_ff"]),
     );
     expect(createCalls[0]).toEqual({
       basePath: "/tmp/workspace",
@@ -346,8 +346,8 @@ describe("pi-fff global config", () => {
     });
     const toolNames = setup.pi.registerTool.mock.calls.map(([tool]) => tool.name);
 
-    expect(toolNames).toContain("ffgrep");
-    expect(toolNames).toContain("fffind");
+    expect(toolNames).toContain("grep_ff");
+    expect(toolNames).toContain("find_ff");
     expect(createCalls[0]).toEqual({
       basePath: "/tmp/workspace",
       frecencyDbPath: "/flag/frecency",
@@ -381,10 +381,10 @@ describe("pi-fff global config", () => {
     const toolNames = setup.pi.registerTool.mock.calls.map(([tool]) => tool.name);
 
     expect(toolNames).toEqual(
-      expect.arrayContaining(["ffgrep", "fffind", "grep", "find"]),
+      expect.arrayContaining(["grep_ff", "find_ff", "grep", "find"]),
     );
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
-      expect.not.arrayContaining(["ffgrep", "fffind"]),
+      expect.not.arrayContaining(["grep_ff", "find_ff"]),
     );
     await shutdown(setup);
   });
@@ -404,8 +404,8 @@ describe("pi-fff session mode", () => {
     fffExtension(setup.pi as any);
 
     expect(setup.pi.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-      "ffgrep",
-      "fffind",
+      "grep_ff",
+      "find_ff",
     ]);
     expect(setup.pi.setActiveTools).not.toHaveBeenCalled();
     await setup.events.get("session_start")?.({ reason: "startup" }, ctx);
@@ -413,9 +413,9 @@ describe("pi-fff session mode", () => {
     const tools = setup.pi.registerTool.mock.calls.map(([tool]) => tool);
     const toolNames = tools.map((tool) => tool.name);
     expect(toolNames).toEqual(
-      expect.arrayContaining(["ffgrep", "fffind", "grep", "find"]),
+      expect.arrayContaining(["grep_ff", "find_ff", "grep", "find"]),
     );
-    const historicalGrep = tools.find((tool) => tool.name === "ffgrep");
+    const historicalGrep = tools.find((tool) => tool.name === "grep_ff");
     const activeGrep = tools.find((tool) => tool.name === "grep");
     const theme = {
       bold: (text: string) => text,
@@ -431,14 +431,14 @@ describe("pi-fff session mode", () => {
       invalidate: mock(() => undefined),
       isError: false,
     });
-    expect(historicalCall.render(80)).toEqual(["ffgrep /TODO/ in ."]);
+    expect(historicalCall.render(80)).toEqual(["grep_ff /TODO/ in ."]);
     expect(activeCall.render(80)).toEqual(["grep /TODO/ in ."]);
     expect(activeGrep.promptGuidelines[0].startsWith("grep:")).toBe(true);
     expect(setup.pi.setActiveTools).toHaveBeenCalledWith(
       expect.arrayContaining(["read", "grep", "find"]),
     );
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
-      expect.not.arrayContaining(["ffgrep", "fffind"]),
+      expect.not.arrayContaining(["grep_ff", "find_ff"]),
     );
 
     await setup.commands.get("fff-mode").handler("", ctx);
@@ -459,14 +459,14 @@ describe("pi-fff session mode", () => {
 
     // Pi core activates every newly registered tool, so the early FFF
     // registrations are active by the time session_start runs.
-    setup.pi.getActiveTools.mockReturnValue(["read", "ffgrep", "fffind"]);
+    setup.pi.getActiveTools.mockReturnValue(["read", "grep_ff", "find_ff"]);
     await setup.events.get("session_start")?.({ reason: "startup" }, ctx);
 
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
       expect.arrayContaining(["read", "grep", "find"]),
     );
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
-      expect.not.arrayContaining(["ffgrep", "fffind"]),
+      expect.not.arrayContaining(["grep_ff", "find_ff"]),
     );
     await shutdown(setup);
   });
@@ -477,18 +477,18 @@ describe("pi-fff session mode", () => {
     fffExtension(setup.pi as any);
 
     expect(setup.pi.registerTool.mock.calls.map(([tool]) => tool.name)).toEqual([
-      "ffgrep",
-      "fffind",
+      "grep_ff",
+      "find_ff",
     ]);
     expect(setup.pi.setActiveTools).not.toHaveBeenCalled();
     await setup.events.get("before_agent_start")?.({}, ctx);
 
     const toolNames = setup.pi.registerTool.mock.calls.map(([tool]) => tool.name);
     expect(toolNames).toEqual(
-      expect.arrayContaining(["ffgrep", "fffind", "grep", "find"]),
+      expect.arrayContaining(["grep_ff", "find_ff", "grep", "find"]),
     );
     expect(setup.pi.setActiveTools).toHaveBeenLastCalledWith(
-      expect.not.arrayContaining(["ffgrep", "fffind"]),
+      expect.not.arrayContaining(["grep_ff", "find_ff"]),
     );
     expect(createCalls).toHaveLength(0);
     await shutdown(setup);
@@ -560,7 +560,7 @@ describe("pi-fff mode switch across /reload", () => {
     await shutdown(first);
 
     const second = await session.load();
-    expect(session.getActiveTools()).toEqual([...PI_DEFAULT_ACTIVE, "ffgrep", "fffind"]);
+    expect(session.getActiveTools()).toEqual([...PI_DEFAULT_ACTIVE, "grep_ff", "find_ff"]);
     await shutdown(second);
   });
 
@@ -568,13 +568,25 @@ describe("pi-fff mode switch across /reload", () => {
     const session = createReloadableSession("tools-and-ui");
 
     const first = await session.load();
-    expect(session.getActiveTools()).toEqual([...PI_DEFAULT_ACTIVE, "ffgrep", "fffind"]);
+    expect(session.getActiveTools()).toEqual([...PI_DEFAULT_ACTIVE, "grep_ff", "find_ff"]);
     await first.commands.get("fff-mode").handler("override", first.ctx);
     await shutdown(first);
 
     const second = await session.load();
     expect(session.getActiveTools()).toEqual([...PI_DEFAULT_ACTIVE, "grep", "find"]);
     await shutdown(second);
+  });
+
+  test("重载后只保留新名称，原先启用的 grep 和 find 继续可用", async () => {
+    const session = createReloadableSession("tools-only", [
+      "grep", "find", "ffgrep", "fffind", "fff-multi-grep",
+    ]);
+    const setup = await session.load();
+    expect(session.getActiveTools()).toEqual(["grep", "find", "grep_ff", "find_ff"]);
+    for (const [tool] of setup.pi.registerTool.mock.calls) {
+      expect(tool.annotations?.readOnlyHint).toBe(true);
+    }
+    await shutdown(setup);
   });
 
   test("keeps user-enabled builtin grep and find when override was never used", async () => {
@@ -590,8 +602,8 @@ describe("pi-fff mode switch across /reload", () => {
       ...PI_DEFAULT_ACTIVE,
       "grep",
       "find",
-      "ffgrep",
-      "fffind",
+      "grep_ff",
+      "find_ff",
     ]);
     await shutdown(setup);
   });
@@ -612,8 +624,8 @@ describe("pi-fff mode switch across /reload", () => {
       ...PI_DEFAULT_ACTIVE,
       "grep",
       "find",
-      "ffgrep",
-      "fffind",
+      "grep_ff",
+      "find_ff",
     ]);
     await shutdown(setup);
   });
@@ -704,7 +716,7 @@ describe("pi-fff $HOME scan warning", () => {
     expect(message).toContain("enableHomeDirScanning");
 
     const toolNames = setup.pi.registerTool.mock.calls.map(([tool]) => tool.name);
-    expect(toolNames).toEqual(["ffgrep", "fffind"]);
+    expect(toolNames).toEqual(["grep_ff", "find_ff"]);
     await shutdown(setup);
   });
 
@@ -967,9 +979,25 @@ describe("compact tool rendering", () => {
     return tool;
   }
 
-  test("ffgrep renders collapsed by default and full when pi reports expanded", async () => {
+  test("提示词优先用 find_ff 找文件、grep_ff 查代码，并说明结构化结果", async () => {
     const setup = await start("tools-and-ui");
-    const tool = toolByName(setup, "ffgrep");
+    const search = toolByName(setup, "grep_ff");
+    expect(search.promptSnippet).toContain("First choice");
+    expect(search.promptGuidelines.join(" ")).toContain("prefer grep_ff over grep");
+    expect(search.description).toContain("definitions_only");
+    expect(search.outputSchema).toBeDefined();
+    const find = toolByName(setup, "find_ff");
+    expect(find.description).toContain("Use first");
+    expect(find.promptGuidelines.join(" ")).toContain("prefer find_ff over find");
+    expect(find.promptGuidelines.join(" ")).toContain("grep_ff");
+    expect(find.promptGuidelines.join(" ")).toContain("results[].path");
+    expect(find.outputSchema).toBeDefined();
+    await shutdown(setup);
+  });
+
+  test("grep_ff renders collapsed by default and full when pi reports expanded", async () => {
+    const setup = await start("tools-and-ui");
+    const tool = toolByName(setup, "grep_ff");
     const context = { state: {}, invalidate: mock(() => undefined), isError: false };
 
     const call = tool.renderCall(
@@ -977,10 +1005,10 @@ describe("compact tool rendering", () => {
       theme,
       context,
     );
-    expect(call.render(80)).toEqual(["ffgrep /TODO/ in . (limit 3, context 2)"]);
+    expect(call.render(80)).toEqual(["grep_ff /TODO/ in . (limit 3, context 2)"]);
 
     const defaultCall = tool.renderCall({ pattern: "TODO", path: "." }, theme, context);
-    expect(defaultCall.render(80)).toEqual(["ffgrep /TODO/ in ."]);
+    expect(defaultCall.render(80)).toEqual(["grep_ff /TODO/ in ."]);
 
     const content = [{ type: "text", text: "first\nsecond\nthird" }];
     const collapsed = tool.renderResult({ content }, { expanded: false }, theme, context);
@@ -990,13 +1018,13 @@ describe("compact tool rendering", () => {
     expect(expanded.text).toBe("first\nsecond\nthird");
   });
 
-  test("fffind result follows the expanded option", async () => {
+  test("find_ff result follows the expanded option", async () => {
     const setup = await start("tools-and-ui");
-    const tool = toolByName(setup, "fffind");
+    const tool = toolByName(setup, "find_ff");
     const context = { state: {}, invalidate: mock(() => undefined), isError: false };
 
     const call = tool.renderCall({ pattern: "index", path: "src" }, theme, context);
-    expect(call.render(80)).toEqual(["fffind index in src"]);
+    expect(call.render(80)).toEqual(["find_ff index in src"]);
 
     const content = [{ type: "text", text: "src/index.ts\nsrc/main.ts" }];
     const collapsed = tool.renderResult({ content }, { expanded: false }, theme, context);
@@ -1007,11 +1035,60 @@ describe("compact tool rendering", () => {
   });
 });
 
-describe("ffgrep per-file cap (#825)", () => {
+describe("find_ff 的结果与翻页", () => {
+  async function startFind() {
+    const setup = await start("tools-only");
+    const tool = setup.pi.registerTool.mock.calls.map(([t]) => t).find(t => t.name === "find_ff");
+    return { setup, run: (params: Record<string, unknown>) => tool.execute("find", params) };
+  }
+
+  test("只有实际的模糊匹配才抽样，续页按展示的数量接着取", async () => {
+    const items = Array.from({ length: 12 }, (_, i) => ({ relativePath: `file ${i}.ts`, gitStatus: "modified" }));
+    fileSearchImpl = (_query, options) => {
+      const { pageIndex, pageSize } = options as { pageIndex: number; pageSize: number };
+      const page = items.slice(pageIndex, pageIndex + pageSize);
+      return { ok: true, value: {
+        items: page, totalMatched: items.length, totalFiles: 30,
+        scores: page.map(() => ({ total: 1, matchType: "fuzzy_path" })),
+      } };
+    };
+    const { setup, run } = await startFind();
+    const first = await run({ pattern: "flts" });
+    const data = first.structuredContent;
+    expect(data.kind).toBe("find");
+    expect(data.weak).toBe(true);
+    expect(data.matches).toBe(12);
+    expect(data.results).toEqual(items.slice(0, 5).map(item => ({ path: item.relativePath, gitStatus: "modified" })));
+    expect(data.text).toBe(first.content[0].text);
+    expect(data.text).toContain("file 0.ts  [modified in git]");
+    expect(data.text).toContain(`cursor="${data.cursor}"`);
+    const next = await run({ pattern: "flts", limit: 3, cursor: data.cursor });
+    const last = await run({ pattern: "flts", cursor: next.structuredContent.cursor });
+    const pages = [first, next, last];
+    expect(pages.flatMap(page => page.structuredContent.results.map((r: { path: string }) => r.path)))
+      .toEqual(items.map(item => item.relativePath));
+    expect(last.details.hasMore).toBe(false);
+    expect(last.structuredContent.cursor).toBeUndefined();
+    expect((await run({ pattern: "flts", limit: 8 })).structuredContent.results).toHaveLength(8);
+    await shutdown(setup);
+  });
+
+  test("没有匹配时提供空结果，不创建游标", async () => {
+    const { setup, run } = await startFind();
+    const empty = await run({ pattern: "missing" });
+    expect(empty.structuredContent).toMatchObject({
+      ok: true, kind: "find", text: empty.content[0].text, matches: 0, results: [], weak: false,
+    });
+    expect(empty.structuredContent.cursor).toBeUndefined();
+    expect(empty.details.hasMore).toBe(false);
+    await shutdown(setup);
+  });
+});
+describe("grep_ff per-file cap (#825)", () => {
   function grepTool(setup: { pi: { registerTool: ReturnType<typeof mock> } }) {
     const tool = setup.pi.registerTool.mock.calls
       .map(([t]) => t)
-      .find((t) => t.name === "ffgrep" || t.name === "grep");
+      .find((t) => t.name === "grep_ff" || t.name === "grep");
     expect(tool).toBeDefined();
     return tool;
   }
@@ -1046,11 +1123,11 @@ describe("ffgrep per-file cap (#825)", () => {
   });
 });
 
-for (const name of ["ffgrep", "fff-multi-grep"]) {
+for (const name of ["grep_ff", "multi_grep_ff"]) {
   describe(`${name} definitions_only`, () => {
-    const normal = name === "ffgrep" ? "classify" : "off";
+    const normal = name === "grep_ff" ? "classify" : "off";
     const params =
-      name === "ffgrep"
+      name === "grep_ff"
         ? { pattern: "Needle", path: "src/" }
         : { patterns: ["Needle"], constraints: "src/" };
 
@@ -1264,7 +1341,7 @@ for (const fuzzyDefinitions of [true, false]) {
     const setup = await start("tools-and-ui");
     const tool = setup.pi.registerTool.mock.calls
       .map(([tool]) => tool)
-      .find((tool) => tool.name === "ffgrep");
+      .find((tool) => tool.name === "grep_ff");
     const params = {
       pattern: "Nedle", // spellchecker:disable-line
       path: "src/",
@@ -1326,7 +1403,7 @@ for (const stage of [3, 4]) {
     const setup = await start("tools-and-ui");
     const tool = setup.pi.registerTool.mock.calls
       .map(([tool]) => tool)
-      .find((tool) => tool.name === "ffgrep");
+      .find((tool) => tool.name === "grep_ff");
     const result = await tool.execute(
       "budget",
       { pattern: "Needle", definitions_only: true },
@@ -1354,7 +1431,7 @@ for (const stage of [1, 2, 3, 4]) {
       const setup = await start("tools-and-ui");
       const tool = setup.pi.registerTool.mock.calls
         .map(([tool]) => tool)
-        .find((tool) => tool.name === "ffgrep");
+        .find((tool) => tool.name === "grep_ff");
       const params = { pattern: "Needle", definitions_only: true };
       const first = await tool.execute("partial", params, abortOptions().signal);
       expect(calls).toHaveLength(stage);
@@ -1385,7 +1462,7 @@ for (const stage of [1, 2, 3, 4]) {
     const setup = await start("tools-and-ui");
     const tool = setup.pi.registerTool.mock.calls
       .map(([tool]) => tool)
-      .find((tool) => tool.name === "ffgrep");
+      .find((tool) => tool.name === "grep_ff");
     const first = await tool.execute(
       "found",
       { pattern: "Needle", definitions_only: true },
@@ -1413,7 +1490,7 @@ test("empty definition search suggests other files and preserves exclusions", as
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   const result = await tool.execute(
     "suggest",
     {
@@ -1451,7 +1528,7 @@ test("empty definition search labels filename suggestions as unverified", async 
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   const result = await tool.execute(
     "suggest",
     { pattern: "NeedleGuide", definitions_only: true },
@@ -1478,7 +1555,7 @@ test("definition fallback stops on cancellation or a native error", async () => 
     const setup = await start("tools-and-ui");
     const tool = setup.pi.registerTool.mock.calls
       .map(([tool]) => tool)
-      .find((tool) => tool.name === "ffgrep");
+      .find((tool) => tool.name === "grep_ff");
     await expect(
       tool.execute(
         "failed",
@@ -1502,7 +1579,7 @@ test("grep cursors keep the original finder when path changes or is omitted", as
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   const first = await tool.execute(
     "first",
     { pattern: "Needle", path: original },
@@ -1516,6 +1593,16 @@ test("grep cursors keep the original finder when path changes or is omitted", as
     abortOptions().signal,
   );
   const next = second.content[0].text.match(/cursor="([^"]+)"/)[1];
+  for (const page of [first, second]) {
+    const data = page.structuredContent;
+    expect(data.text).toBe(page.content[0].text);
+    expect(data.cursor).toBe(page === first ? cursor : next);
+    expect(data.results).toEqual([{
+      path: path.join(original, "src/hit.rs"),
+      matchLines: [1],
+      lines: [{ line: 1, text: "Needle();" }],
+    }]);
+  }
   await tool.execute("third", { pattern: "Needle", cursor: next }, abortOptions().signal);
   expect(originalFinder.grep).toHaveBeenCalledTimes(3);
   expect(new Set(queries).size).toBe(1);
@@ -1534,7 +1621,7 @@ test("definition search resolves excludes against an outside-workspace finder", 
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   const result = await tool.execute(
     "outside",
     {
@@ -1565,7 +1652,7 @@ test("outside-workspace path gets an exact finder instead of a broader cached on
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   expect(tool).toBeDefined();
   await tool.execute("warmup", { pattern: "Needle", path: broad }, abortOptions().signal);
   const broadFinder = finderFor(broad);
@@ -1586,7 +1673,7 @@ test("grep rejects cursors whose finder was destroyed", async () => {
   const setup = await start("tools-and-ui");
   const tool = setup.pi.registerTool.mock.calls
     .map(([tool]) => tool)
-    .find((tool) => tool.name === "ffgrep");
+    .find((tool) => tool.name === "grep_ff");
   const first = await tool.execute("first", { pattern: "Needle" }, abortOptions().signal);
   const cursor = first.content[0].text.match(/cursor="([^"]+)"/)[1];
   finders[finders.length - 1].destroy();
