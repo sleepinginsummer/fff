@@ -33,6 +33,61 @@ fn saving_an_indexed_file_stays_incremental() {
 }
 
 #[test]
+fn full_session_still_updates_restored_files() {
+    use crate::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
+
+    let f = Fixture::new();
+    f.write("target.txt", "old text");
+    f.write("anchor.txt", "magentasparrow");
+    for i in 0..128 {
+        f.write(&format!("base{i}.txt"), "ordinary background");
+    }
+    let mut picker = FilePicker::new(FilePickerOptions {
+        base_path: f.base.to_string_lossy().into_owned(),
+        watch: false,
+        enable_content_indexing: true,
+        enable_mmap_cache: false,
+        ..Default::default()
+    })
+    .unwrap();
+    picker.collect_files().unwrap();
+    let snapshot = picker.export_layer(0).unwrap();
+    *f.picker.write().unwrap() = Some(picker);
+    f.picker.import_base(snapshot, &f.frecency).unwrap();
+    assert!(f.picker.wait_for_indexing_complete(Duration::from_secs(10)));
+
+    let query = parse_grep_query("magentasparrow");
+    let opts = GrepSearchOptions {
+        mode: GrepMode::PlainText,
+        time_budget_ms: 0,
+        ..Default::default()
+    };
+    {
+        let mut guard = f.picker.write().unwrap();
+        let picker = guard.as_mut().unwrap();
+        assert!(picker.bigram_index().is_some());
+        assert_eq!(picker.grep(&query, &opts).matches.len(), 1);
+        for i in 0..MAX_OVERFLOW_FILES {
+            let name = format!("new{i}.txt");
+            f.write(&name, "filler");
+            picker.handle_create_or_modify(f.path(&name)).unwrap();
+        }
+    }
+
+    f.write("target.txt", "new magentasparrow");
+    let delta = f.feed([modify(f.path("target.txt"))]);
+    f.assert_no_rescan(&delta, "editing a restored file");
+    let guard = f.picker.read().unwrap();
+    let picker = guard.as_ref().unwrap();
+    assert_eq!(picker.watcher_additions(), MAX_OVERFLOW_FILES);
+    assert_eq!(
+        picker.get_file_by_path(f.path("target.txt")).unwrap().size,
+        18
+    );
+    assert_eq!(picker.grep(&query, &opts).matches.len(), 2);
+}
+
+#[test]
 fn editor_atomic_save_stays_incremental() {
     let f = Fixture::new();
     f.write("src/main.rs", "fn main() {}");
@@ -383,6 +438,42 @@ fn batch_at_the_overflow_boundary_stays_incremental() {
 }
 
 #[test]
+fn imported_entries_do_not_count_toward_the_watcher_cap() {
+    let f = Fixture::new();
+    f.write("src/main.rs", "fn main() {}");
+    f.index();
+
+    let entries: Vec<String> = (0..MAX_OVERFLOW_FILES)
+        .map(|i| format!("virtual/entry{i}.rs"))
+        .collect();
+    let snapshot = crate::index::snapshot::tests::snapshot(
+        &entries.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    {
+        let mut guard = f.picker.write().unwrap();
+        let picker = guard.as_mut().unwrap();
+        picker.import_layer(snapshot).expect("add entries");
+    }
+
+    let check_create = |path: &str| {
+        f.write(path, "");
+        let delta = f.feed([create(f.path(path))]);
+        f.assert_no_rescan(&delta, "a created file after a bulk import");
+        assert!(f.is_indexed(path));
+        assert!(f.is_indexed("virtual/entry0.rs"));
+    };
+    check_create("src/created.rs");
+    f.picker
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .collect_files()
+        .unwrap();
+    check_create("src/after_rescan.rs");
+}
+
+#[test]
 fn event_batch_at_four_times_index_capacity_stays_incremental() {
     let f = Fixture::new();
     f.write("src/main.rs", "fn main() {}");
@@ -486,6 +577,33 @@ fn events_after_a_suppressed_kernel_rescan_are_still_applied() {
     assert!(
         f.is_indexed("src/added.rs"),
         "suppressing the rescan must not drop the rest of the batch"
+    );
+}
+
+#[test]
+fn a_throttled_kernel_rescan_does_not_walk_the_flagged_directory() {
+    let f = Fixture::new();
+    f.write("src/main.rs", "fn main() {}");
+    f.index();
+
+    // macOS reports "rescan: user dropped" with the watch root as the only path.
+    let dropped = || {
+        DebouncedEvent::new(
+            Event::new(EventKind::Other)
+                .add_path(f.base.clone())
+                .set_flag(Flag::Rescan),
+            Instant::now(),
+        )
+    };
+    let (delta, _) = f.feed_with_new_dirs([dropped()]);
+    assert_eq!(delta.count(RescanReason::KernelEventLoss), 1);
+    f.picker.wait_for_indexing_complete(Duration::from_secs(10));
+
+    let (delta, new_dirs) = f.feed_with_new_dirs([dropped()]);
+    assert_eq!(delta.count_throttled(RescanReason::KernelEventLoss), 1);
+    assert!(
+        new_dirs.is_empty(),
+        "a throttled rescan must not re-walk the root as a new directory, got {new_dirs:?}"
     );
 }
 
@@ -665,6 +783,16 @@ fn ambiguous_batch_falls_back_to_remove_and_create() {
     let f = Fixture::new();
     f.write("src/a.rs", "same");
     f.write("src/b.rs", "same");
+    let mtime = std::fs::metadata(f.path("src/a.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(f.path("src/b.rs"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
     f.index();
     let events = f.subscribe("**");
 
@@ -805,6 +933,13 @@ impl Fixture {
     }
 
     fn feed(&self, events: impl IntoIterator<Item = DebouncedEvent>) -> RescanStats {
+        self.feed_with_new_dirs(events).0
+    }
+
+    fn feed_with_new_dirs(
+        &self,
+        events: impl IntoIterator<Item = DebouncedEvent>,
+    ) -> (RescanStats, Vec<PathBuf>) {
         let before = self.picker.rescan_stats();
         let (workspace, worker) = {
             let guard = self.picker.read().unwrap();
@@ -814,7 +949,7 @@ impl Fixture {
                 Arc::clone(&picker.scm_status_worker),
             )
         };
-        handle_debounced_events(
+        let new_dirs = handle_debounced_events(
             &WatcherOptions::default(),
             events.into_iter().collect(),
             &self.base,
@@ -824,7 +959,7 @@ impl Fixture {
             &worker,
         );
 
-        self.picker.rescan_stats().since(&before)
+        (self.picker.rescan_stats().since(&before), new_dirs)
     }
 
     fn assert_no_rescan(&self, delta: &RescanStats, what: &str) {

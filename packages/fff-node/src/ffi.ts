@@ -58,6 +58,7 @@ import type {
   FileItem,
   GrepMatch,
   GrepResult,
+  LayerInfo,
   Location,
   MixedItem,
   MixedSearchResult,
@@ -417,6 +418,23 @@ export function ffiCreate(
     freeResultMemory: false,
   }) as JsExternal;
 
+  return readCreateResult(rawPtr);
+}
+
+export function ffiOpenMapped(basePath: string, indexPath: string): Result<NativeHandle> {
+  loadLibrary();
+  const rawPtr = load({
+    library: LIBRARY_KEY,
+    funcName: "fff_open_mapped_index",
+    retType: DataType.External,
+    paramsType: [DataType.String, DataType.String],
+    paramsValue: [basePath, indexPath],
+    freeResultMemory: false,
+  }) as JsExternal;
+  return readCreateResult(rawPtr);
+}
+
+function readCreateResult(rawPtr: JsExternal): Result<NativeHandle> {
   const [structData] = restorePointer({
     retType: [FFF_RESULT_STRUCT],
     paramsValue: wrapPointer([rawPtr]),
@@ -428,7 +446,7 @@ export function ffiCreate(
     if (success) {
       const handle = structData.handle;
       if (isNullPointer(handle)) {
-        return err("fff_create_instance_with returned null handle");
+        return err("Native finder creation returned a null handle");
       }
       return { ok: true, value: handle };
     } else {
@@ -1865,6 +1883,71 @@ export function ffiWatchCleanupAfterDestroy(
   }
   watchInstances.delete(handle as unknown);
   releaseWatchTrampolineIfIdle();
+}
+
+/**
+ * Live file count of `layer` (0 = base scan).
+ */
+export function ffiLayerFileCount(handle: NativeHandle, layer: number): Result<number> {
+  return callIntResult(
+    "fff_layer_file_count",
+    [DataType.External, DataType.U8],
+    [handle, layer],
+  );
+}
+
+/**
+ * Every overlay layer, oldest first.
+ */
+export function ffiLayerList(handle: NativeHandle): Result<LayerInfo[]> {
+  const parsed = callJsonResult<LayerInfo[] | undefined>(
+    "fff_layer_list",
+    [DataType.External],
+    [handle],
+  );
+  if (!parsed.ok) return parsed;
+  return { ok: true, value: parsed.value ?? [] };
+}
+
+/**
+ * Write `layer` (0 = base scan) to `filePath`. Returns bytes written.
+ */
+export function ffiLayerSave(
+  handle: NativeHandle,
+  layer: number,
+  filePath: string,
+): Result<number> {
+  return callIntResult(
+    "fff_layer_save",
+    [DataType.External, DataType.U8, DataType.String],
+    [handle, layer, filePath],
+  );
+}
+
+/**
+ * Load a layer file as a new sealed overlay. Returns its id.
+ */
+export function ffiLayerLoad(
+  handle: NativeHandle,
+  filePath: string,
+  mapped = false,
+): Result<number> {
+  return callIntResult(
+    mapped ? "fff_layer_map" : "fff_layer_load",
+    [DataType.External, DataType.String],
+    [handle, filePath],
+  );
+}
+
+/**
+ * Load a layer file as the base scan. Returns the file count.
+ */
+export function ffiBaseLoad(handle: NativeHandle, filePath: string): Result<number> {
+  return callIntResult(
+    "fff_base_load",
+    [DataType.External, DataType.String],
+    [handle, filePath],
+  );
 }
 
 /**

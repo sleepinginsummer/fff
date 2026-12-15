@@ -198,7 +198,7 @@ impl BackgroundWatcher {
         watch_tx: mpsc::Sender<WatchTask>,
         scm_status_worker: Arc<dyn ScmStatusWorker>,
     ) -> Result<Debouncer, Error> {
-        let config = Config::default()
+        let notify_config = Config::default()
             .with_follow_symlinks(false)
             // only the actual modification events, ignore the open syscals that we can generate by
             // our own grep calls and preview window rendering
@@ -209,8 +209,10 @@ impl BackgroundWatcher {
         let shared_picker_for_watching = shared_picker.clone();
         let file_picker = shared_picker.weaken();
         let mut debouncer = new_debouncer_opt(
-            DEBOUNCE_TIMEOUT,
-            Some(DEBOUNCE_TIMEOUT / 2), // tick rate for the event span
+            notify_debouncer_full::Config::default()
+                .with_timeout(DEBOUNCE_TIMEOUT)
+                .with_tick_rate(DEBOUNCE_TIMEOUT / 2)
+                .with_notify_config(notify_config),
             {
                 move |result: DebounceEventResult| match result {
                     Ok(events) => {
@@ -245,7 +247,6 @@ impl BackgroundWatcher {
             // for us because any rename to the file will anyway require the removing from the
             // ordedred index and adding it back with the new name
             NoCache::new(),
-            config,
         )?;
 
         if use_recursive {
@@ -550,7 +551,9 @@ pub(crate) fn handle_debounced_events(
 
                 paths_to_remove.push((path.as_path(), maybe_directory));
             } else if is_dir {
-                if !is_ignored {
+                // A throttled rescan marker names a subtree to rescan, not a new directory:
+                // walking it would bypass the throttle. The next admitted rescan catches up.
+                if !is_ignored && !debounced_event.event.need_rescan() {
                     new_dirs_to_watch.push(path.to_path_buf());
                 }
             } else if !is_ignored {
@@ -675,7 +678,8 @@ pub(crate) fn handle_debounced_events(
         files_to_update_git_status.reserve(paths_to_add_or_modify.len());
         let mut landed_renames = ahash::AHashSet::with_capacity(renames.len());
         for path in &paths_to_add_or_modify {
-            if picker.get_overflow_files().len() >= MAX_OVERFLOW_FILES
+            if !picker.is_restoring_base()
+                && picker.watcher_additions() >= MAX_OVERFLOW_FILES
                 && picker.get_file_by_path(path).is_none()
             {
                 index_update_rejected = true;
@@ -712,7 +716,7 @@ pub(crate) fn handle_debounced_events(
             }
         }
 
-        overflow_count = picker.get_overflow_files().len();
+        overflow_count = picker.watcher_additions();
     }
 
     info!(

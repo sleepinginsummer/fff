@@ -564,6 +564,18 @@ export interface MultiGrepOptions {
   classifyDefinitions?: DefinitionMode | boolean;
 }
 
+/** One overlay layer of the index. */
+export interface LayerInfo {
+  id: number;
+  label: string | null;
+  /** Index slots owned by the layer, tombstones included. */
+  fileCount: number;
+  liveFileCount: number;
+  dirCount: number;
+  /** Bytes held by the layer's path arena. */
+  arenaBytes: number;
+}
+
 /**
  * The shared instance surface implemented by `FileFinder` in both
  * `@ff-labs/fff-node` and `@ff-labs/fff-bun`.
@@ -663,6 +675,37 @@ export interface FileFinderApi {
 
   /** Health/diagnostics information for this instance. */
   healthCheck(testPath?: string): Result<HealthCheck>;
+
+  /** Every overlay layer, oldest first. The base scan (layer 0) is not listed. */
+  listLayers(): Result<LayerInfo[]>;
+
+  /** Live file count of `layer` (0 = base scan). */
+  layerFileCount(layer: number): Result<number>;
+
+  /** Write `layer` (0 = base scan) to a file. Returns bytes written. */
+  saveLayer(layer: number, filePath: string): Result<number>;
+
+  /** Map an intact layer saved by this build on this platform. Replace it atomically while open. */
+  mapLayer(filePath: string): Result<number>;
+
+  /** Load a layer file as a new sealed overlay. Returns its id. Fails when three overlays exist. */
+  loadLayer(filePath: string): Result<number>;
+
+  /**
+   * Load a layer file as the base scan in the background, like a rescan:
+   * explicit overlays are kept, frecency and content indexing are applied.
+   * Returns the file count; wait with `waitForScan` before searching.
+   * Wait with `waitForIndexReady` before changing layers or loading another base.
+   */
+  loadBase(filePath: string): Result<number>;
+}
+
+/** @internal The C API addresses layers with a u8. */
+export function checkLayerId(layer: number): Result<number> {
+  if (!Number.isInteger(layer) || layer < 0 || layer > 255) {
+    return err(`layer must be an integer in 0..255, got ${layer}`);
+  }
+  return ok(layer);
 }
 
 /** @internal Convert the public mode to the C integer argument. */

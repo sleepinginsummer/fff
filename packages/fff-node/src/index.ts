@@ -56,6 +56,7 @@ export type {
   GrepResult,
   HealthCheck,
   InitOptions,
+  LayerInfo,
   Location,
   MixedItem,
   MixedSearchResult,

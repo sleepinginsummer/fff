@@ -38,6 +38,7 @@
  * | `fff_health_check`         | `handle`      | `*mut c_char` (JSON string)   |
  * | `fff_get_historical_query` | `handle`      | `*mut c_char` (string or null)|
  * | `fff_wait_for_scan`        | `int_value`   | 1 = completed, 0 = timed out  |
+ * | `fff_wait_for_indexing_complete` | `int_value` | 1 = completed, 0 = timed out |
  * | `fff_track_query`          | `int_value`   | 1 = success, 0 = failure      |
  * | `fff_refresh_git_status`   | `int_value`   | number of files updated       |
  * | `fff_scan_files`           | (none)        | success flag only             |
@@ -744,6 +745,15 @@ struct FffResult *fff_get_scan_progress(void *fff_handle);
 struct FffResult *fff_wait_for_scan(void *fff_handle, uint64_t timeout_ms);
 
 /**
+ * Wait for the filesystem walk and post-scan indexing before changing index layers.
+ * Returns 1 if the picker is ready, or 0 on timeout.
+ *
+ * # Safety
+ * `fff_handle` must be a valid instance pointer from `fff_create_instance`.
+ */
+struct FffResult *fff_wait_for_indexing_complete(void *fff_handle, uint64_t timeout_ms);
+
+/**
  * Wait for the background file watcher to be ready.
  *
  * ## Safety
@@ -1396,6 +1406,61 @@ uint32_t fff_grep_result_get_next_file_offset(const struct FffGrepResult *r);
  * `r` must be a valid `FffGrepResult` pointer or null.
  */
 const char *fff_grep_result_get_regex_fallback_error(const struct FffGrepResult *r);
+
+/**
+ * Return the number of live files in the layer (0 for the base scan).
+ * # Safety
+ * Provide a live instance.
+ */
+struct FffResult *fff_layer_file_count(void *fff_handle, uint8_t layer);
+
+/**
+ * Return overlay metadata as a JSON array in `handle`. Free it with `fff_free_string`.
+ * # Safety
+ * Provide a live instance.
+ */
+struct FffResult *fff_layer_list(void *fff_handle);
+
+/**
+ * Save a layer (0 for the base scan) and return the number of bytes written.
+ * # Safety
+ * Provide a live instance and a NUL-terminated UTF-8 path.
+ */
+struct FffResult *fff_layer_save(void *fff_handle, uint8_t layer, const char *path);
+
+/**
+ * Open a saved directory index for immediate search without walking or watching the root.
+ * # Safety
+ * Supply two NUL-terminated UTF-8 paths. Only map intact snapshots saved by this build
+ * on this platform. Replace the file atomically while readers hold it.
+ */
+struct FffResult *fff_open_mapped_index(const char *base_path,
+                                        const char *index_path);
+
+/**
+ * Attach an immutable memory-mapped layer and return its id.
+ * # Safety
+ * Provide a live handle and NUL-terminated UTF-8 path. Only map intact snapshots saved by
+ * this build on this platform. Replace the file atomically while readers hold it.
+ */
+struct FffResult *fff_layer_map(void *fff_handle,
+                                const char *path);
+
+/**
+ * Load a sealed overlay and return its layer ID. Fails when every layer ID is in use.
+ * # Safety
+ * Provide a live instance and a NUL-terminated UTF-8 path.
+ */
+struct FffResult *fff_layer_load(void *fff_handle, const char *path);
+
+/**
+ * Start a base scan from a snapshot and return its file count.
+ * Use `fff_wait_for_scan` before searching.
+ * Use `fff_wait_for_indexing_complete` before changing layers.
+ * # Safety
+ * Provide a live instance and a NUL-terminated UTF-8 path.
+ */
+struct FffResult *fff_base_load(void *fff_handle, const char *path);
 
 /**
  * Register the instance-wide watch callback used by all `fff_watch`

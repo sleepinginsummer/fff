@@ -13,5 +13,8 @@ pub(crate) use candidates::*;
 
 pub mod constraints;
 
-mod content_signature;
-pub(crate) use content_signature::ContentProbe;
+pub mod layers;
+
+pub(crate) mod path_index;
+
+pub mod snapshot;

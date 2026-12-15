@@ -162,6 +162,33 @@ Notes:
 - Watching requires the instance to be created with watching enabled
   (the default).
 
+## Index layers
+
+Layer 0 is the base scan. Layer 1 holds new paths. Layers 2 and 3
+accept saved snapshots from other trees. Each snapshot is read-only and
+keeps its ID across rescans. Contents are read from the current tree.
+
+```typescript
+import type { Result } from "@ff-labs/fff-bun";
+
+function checked<T>(result: Result<T>): T {
+  if (!result.ok) throw new Error(result.error);
+  return result.value;
+}
+
+if (!checked(await finder.waitForIndexReady())) throw new Error("Initial indexing timed out");
+checked(finder.saveLayer(0, "/tmp/base.fff"));
+const id = checked(finder.loadLayer("/tmp/other-tree.fff"));
+checked(finder.saveLayer(id, "/tmp/export.fff"));
+
+for (const layer of checked(finder.listLayers())) {
+  console.log(layer.id, layer.label, layer.liveFileCount);
+}
+```
+
+Use `mapLayer` to map the snapshot's paths. Keep the file unchanged or replace
+it atomically while the finder is open. Loading a third snapshot fails.
+
 ## API Reference
 
 Verify the latest API in the local interface at [`./src/fff-api.ts`](./src/fff-api.ts). Every field and type is documented.

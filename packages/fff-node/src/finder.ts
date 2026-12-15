@@ -10,7 +10,9 @@
 
 import {
   ensureLoaded,
+  ffiBaseLoad,
   ffiCreate,
+  ffiOpenMapped,
   ffiDestroy,
   ffiGetBasePath,
   ffiGetHistoricalQuery,
@@ -18,6 +20,10 @@ import {
   ffiGlob,
   ffiHealthCheck,
   ffiIsScanning,
+  ffiLayerFileCount,
+  ffiLayerList,
+  ffiLayerLoad,
+  ffiLayerSave,
   ffiLiveGrep,
   ffiMultiGrep,
   ffiRefreshGitStatus,
@@ -44,6 +50,7 @@ import type {
   GrepResult,
   HealthCheck,
   InitOptions,
+  LayerInfo,
   MixedSearchResult,
   MultiGrepOptions,
   Result,
@@ -55,7 +62,7 @@ import type {
   WatchUnsubscribe,
 } from "./fff-api.js";
 
-import { err } from "./fff-api.js";
+import { checkLayerId, err } from "./fff-api.js";
 
 /**
  * FileFinder - Fast file finder with fuzzy search
@@ -97,6 +104,15 @@ export class FileFinder implements FileFinderApi {
 
   private constructor(handle: NativeHandle) {
     this.handle = handle;
+  }
+
+  /** Open an intact index saved by this build on this platform. Replace it atomically while open. */
+  static openMapped(basePath: string, indexPath: string): Result<FileFinder> {
+    if (!basePath || !indexPath || basePath.includes("\0") || indexPath.includes("\0")) {
+      return err("Mapped index paths must be nonempty and cannot contain NUL");
+    }
+    const result = ffiOpenMapped(basePath, indexPath);
+    return result.ok ? { ok: true, value: new FileFinder(result.value) } : result;
   }
 
   /**
@@ -688,6 +704,56 @@ export class FileFinder implements FileFinderApi {
    */
   healthCheck(testPath?: string): Result<HealthCheck> {
     return ffiHealthCheck(this.handle, testPath || "") as Result<HealthCheck>;
+  }
+
+  /** Every overlay layer, oldest first. The base scan (layer 0) is not listed. */
+  listLayers(): Result<LayerInfo[]> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    return ffiLayerList(guard.value);
+  }
+
+  /** Live file count of `layer` (0 = base scan). */
+  layerFileCount(layer: number): Result<number> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    const id = checkLayerId(layer);
+    if (!id.ok) return id;
+    return ffiLayerFileCount(guard.value, id.value);
+  }
+
+  /** Write `layer` (0 = base scan) to a file. Returns bytes written. */
+  saveLayer(layer: number, filePath: string): Result<number> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    const id = checkLayerId(layer);
+    if (!id.ok) return id;
+    return ffiLayerSave(guard.value, id.value, filePath);
+  }
+
+  /** Map an intact layer saved by this build on this platform. Replace it atomically while open. */
+  mapLayer(filePath: string): Result<number> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    if (!filePath || filePath.includes("\0")) return err("Invalid mapped layer path");
+    return ffiLayerLoad(guard.value, filePath, true);
+  }
+
+  /** Load a layer file as a new sealed overlay. Returns its id. Fails when three overlays exist. */
+  loadLayer(filePath: string): Result<number> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    return ffiLayerLoad(guard.value, filePath);
+  }
+
+  /**
+   * Load a layer file as the base scan, replacing the current one while
+   * keeping explicit overlays. Returns the file count.
+   */
+  loadBase(filePath: string): Result<number> {
+    const guard = this.ensureAlive();
+    if (!guard.ok) return guard;
+    return ffiBaseLoad(guard.value, filePath);
   }
 
   /**

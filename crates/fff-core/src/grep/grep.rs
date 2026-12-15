@@ -7,7 +7,7 @@ use crate::index::{
     regex_candidates,
 };
 use crate::simd_string_utils::memmem;
-use crate::types::{ContentCacheBudget, FileItem, MmapSlot};
+use crate::types::{ContentCacheBudget, FileItem, SearchMaps};
 use fff_grep::{
     Searcher, SearcherBuilder, Sink, SinkMatch,
     matcher::{Match, Matcher, NoError},
@@ -203,8 +203,8 @@ pub(crate) fn grep_search<'a>(
     bigram_overlay: Option<&BigramOverlay>,
     abort_signal: &AtomicBool,
     base_path: &Path,
-    arena: crate::simd_path::ArenaPtr,
-    overflow_arena: crate::simd_path::ArenaPtr,
+    follow_symlinks: bool,
+    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
     let result = grep_search_parsed(
         files,
@@ -216,8 +216,8 @@ pub(crate) fn grep_search<'a>(
         bigram_overlay,
         abort_signal,
         base_path,
-        arena,
-        overflow_arena,
+        follow_symlinks,
+        arenas,
     );
 
     // Constraint parsing can swallow tokens the user meant literally (e.g. `!=`
@@ -252,8 +252,8 @@ pub(crate) fn grep_search<'a>(
             bigram_overlay,
             abort_signal,
             base_path,
-            arena,
-            overflow_arena,
+            follow_symlinks,
+            arenas,
         );
         if !unfiltered.matches.is_empty() || unfiltered.next_file_offset != 0 {
             return result;
@@ -292,8 +292,8 @@ pub(crate) fn grep_search<'a>(
         bigram_overlay,
         abort_signal,
         base_path,
-        arena,
-        overflow_arena,
+        follow_symlinks,
+        arenas,
     );
 
     if fallback.matches.is_empty() {
@@ -315,8 +315,8 @@ fn grep_search_parsed<'a>(
     bigram_overlay: Option<&BigramOverlay>,
     abort_signal: &AtomicBool,
     base_path: &Path,
-    arena: crate::simd_path::ArenaPtr,
-    overflow_arena: crate::simd_path::ArenaPtr,
+    follow_symlinks: bool,
+    arenas: crate::index::layers::LayerArenas,
 ) -> GrepResult<'a> {
     let constraints_from_query = &query.constraints[..];
 
@@ -342,8 +342,7 @@ fn grep_search_parsed<'a>(
                 bigram_candidates.as_deref(),
                 base_count,
                 options,
-                arena,
-                overflow_arena,
+                arenas,
             );
 
             if files_to_search.is_empty() {
@@ -360,8 +359,8 @@ fn grep_search_parsed<'a>(
                 budget,
                 abort_signal,
                 base_path,
-                arena,
-                overflow_arena,
+                follow_symlinks,
+                arenas,
             );
         }
         GrepMode::Regex => build_regex(&grep_text, casing)
@@ -395,20 +394,12 @@ fn grep_search_parsed<'a>(
     let finder = NeedleFinder::new(&finder_pattern, case_insensitive);
     let pattern_len = finder_pattern.len() as u32;
 
-    let (bigram_candidates, content_probe) = if let Some(re) = &regex {
-        regex_candidates(
-            files,
-            bigram_index,
-            bigram_overlay,
-            re.as_str(),
-            case_insensitive,
-        )
+    // PlainText (or regex-fallback-to-plain): literal bigram query.
+    // Regex: decompose the pattern HIR into an AND/OR bigram query tree.
+    let bigram_candidates = if regex.is_none() {
+        literal_candidates(bigram_index, bigram_overlay, &[&effective_pattern])
     } else {
-        let patterns = [effective_pattern.as_ref()];
-        (
-            literal_candidates(bigram_index, bigram_overlay, &patterns),
-            crate::index::ContentProbe::literals(files, bigram_index, bigram_overlay, &patterns),
-        )
+        regex_candidates(bigram_index, bigram_overlay, &effective_pattern)
     };
 
     let (mut files_to_search, filtered_file_count) = prefilter_with_filepath_retry(
@@ -417,8 +408,7 @@ fn grep_search_parsed<'a>(
         bigram_candidates.as_deref(),
         base_count,
         options,
-        arena,
-        overflow_arena,
+        arenas,
     );
 
     if files_to_search.is_empty() {
@@ -444,13 +434,12 @@ fn grep_search_parsed<'a>(
         &mut files_to_search,
         options,
         &GrepContext {
-            content_probe: content_probe.as_ref(),
             total_files,
             filtered_file_count,
             budget,
             base_path,
-            arena,
-            overflow_arena,
+            follow_symlinks,
+            arenas,
             prefilter: should_prefilter.then_some(&finder),
             abort_signal,
         },
@@ -569,9 +558,8 @@ pub(super) struct GrepContext<'a, 'b> {
     pub(super) filtered_file_count: usize,
     pub(super) budget: &'a ContentCacheBudget,
     pub(super) base_path: &'a Path,
-    pub(super) arena: crate::simd_path::ArenaPtr,
-    pub(super) overflow_arena: crate::simd_path::ArenaPtr,
-    pub(super) content_probe: Option<&'a crate::index::ContentProbe<'a>>,
+    pub(super) follow_symlinks: bool,
+    pub(super) arenas: crate::index::layers::LayerArenas,
     pub(super) prefilter: Option<&'a NeedleFinder<'b>>,
     pub(super) abort_signal: &'a AtomicBool,
 }
@@ -579,11 +567,7 @@ pub(super) struct GrepContext<'a, 'b> {
 impl GrepContext<'_, '_> {
     #[inline]
     fn arena_for_file(&self, file: &FileItem) -> crate::simd_path::ArenaPtr {
-        if file.is_overflow() {
-            self.overflow_arena
-        } else {
-            self.arena
-        }
+        self.arenas.get(file.layer_id())
     }
 }
 
@@ -651,7 +635,7 @@ where
                 // tested it out a few times, this is just fine for rayon worker in this specific
                 // case it doesn't reallocate this many times and it is actually faster than using
                 // scoped threads with a predefined local scratch buffers because of spawn cost
-                || (Vec::with_capacity(64 * 1024), MmapSlot::default(), false),
+                || (Vec::with_capacity(64 * 1024), SearchMaps::default(), false),
                 |(buf, mmap_slot, aborted), (local_idx, file)| {
                     // check the clock on every 8th file only; `aborted` latches for the
                     // rest of this worker's range. File 0 is never skipped so a page
@@ -666,10 +650,6 @@ where
                         return None;
                     }
 
-                    if ctx.content_probe.is_some_and(|probe| probe.rejects(file)) {
-                        return None;
-                    }
-
                     let content = file.get_content_for_search(
                         buf,
                         mmap_slot,
@@ -677,6 +657,8 @@ where
                         ctx.base_path,
                         ctx.budget,
                         base_dir.as_ref(),
+                        options.max_file_size,
+                        ctx.follow_symlinks,
                     )?;
 
                     // Fast whole-file memmem check before entering the
