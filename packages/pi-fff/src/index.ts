@@ -904,8 +904,6 @@ export default function fffExtension(pi: ExtensionAPI) {
         return;
       }
 
-      await ensureFinder(activeCwd);
-
       // Warn when launched from $HOME with home scanning on: indexing a large
       // home tree can run for a long time in the background (issue #743).
       const atHome = enableHomeDirScanning && isHomeDir(activeCwd);
@@ -917,9 +915,17 @@ export default function fffExtension(pi: ExtensionAPI) {
         );
       }
 
-      // waitForScan() also resolves on timeout, so poll until the scan really
-      // settles before clearing the footer.
-      if (atHome) trackHomeScanStatus();
+      const generation = finderGeneration;
+      void ensureFinder(activeCwd)
+        .then(() => {
+          if (generation === finderGeneration && atHome) trackHomeScanStatus();
+        })
+        .catch((error: unknown) => {
+          if (generation === finderGeneration) {
+            if (atHome) stopHomeScanStatus();
+            reportInitFailure(ctx, error);
+          }
+        });
     } catch (error: unknown) {
       reportInitFailure(ctx, error);
     }
@@ -976,8 +982,9 @@ export default function fffExtension(pi: ExtensionAPI) {
       }
 
       const markerWidth = visibleWidth(this.marker);
+      if (previewWidth < markerWidth) return [this.suffix];
       return [
-        `${sliceByColumn(this.preview, 0, Math.max(0, previewWidth - markerWidth), true)}${this.marker} ${this.suffix}`,
+        `${sliceByColumn(this.preview, 0, previewWidth - markerWidth, true)}${this.marker} ${this.suffix}`,
       ];
     }
 

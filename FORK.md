@@ -1,9 +1,10 @@
 # pi-fff 多会话宿主修复
 
-本分支已合并上游 `main` 的 `31eee1e`（v0.12.1）。Git 安装入口和插件均固定使用 `0.12.1` 的原生绑定，与上游稳定发布保持一致。
+本分支已合并上游 `main` 的 `a43001f1`（v0.12.1 之后）。Git 安装入口和插件均固定使用 `0.12.1` 的原生绑定，与上游稳定发布保持一致。
 
 ## 行为
 
+- 会话启动时在后台预热索引。首次搜索复用正在初始化的实例，初始化期间关闭会话会释放迟到的租约。
 - 所有原生操作在同一常驻子进程串行执行，包括创建、状态查询、搜索和销毁。Web 宿主通过异步 IPC 收发结果。
 - 实际索引按真实目录与索引配置共享。同一目录的多个会话只创建一份索引，但每次 acquire 都有独立租约；释放租约立即令代理失效。
 - grep 与 find 的游标缓存分别属于会话。关闭、更换 cwd 时清空；辅助索引淘汰、进程重启后旧代理不能继续分页。另一个会话仍持有同一实际索引也不会延长旧租约寿命。
@@ -24,6 +25,8 @@ pi install git:github.com/sleepinginsummer/fff@fix/pi-fff-process-isolation
 已有上游 npm 插件时，应先移除旧包的加载配置，避免两份扩展同时注册工具。安装后在会话中执行 `/reload`。需要可复现部署时，将上述分支名换成已验证的提交 SHA。
 
 ## 测试
+
+在 macOS 上验证多行解构箭头函数的定义识别修复时，从仓库根目录运行 `cargo build --locked --release -p fff-c --no-default-features --features zlob`，再执行 `export FFF_C_LIB="$PWD/target/release/libfff_c.dylib"`。后续从该终端启动的插件会使用自编译库，默认 npm 二进制尚未包含该修复。
 
 ```bash
 cd packages/pi-fff
