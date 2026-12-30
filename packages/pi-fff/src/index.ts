@@ -1056,7 +1056,7 @@ export default function fffExtension(pi: ExtensionAPI) {
   const grepSchema = Type.Object({
     definitions_only: definitionsOnlySchema,
     pattern: Type.String({
-      description: "Search pattern (literal text or regex)",
+      description: "Text or regex. For definitions use the bare name only, without class, function or ().",
     }),
     path: Type.Optional(
       Type.String({
@@ -1092,7 +1092,7 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   queueTool(() => toolNames.grep, {
-    description: `Use first for code search, definitions, references and edits. Prefer this indexed search over ripgrep for exploration. Set definitions_only: true to locate a declaration. With hashline, hits (line:│ anchor│text) and context (line-│ anchor│text) can be edited directly. Smart case, automatic regex detection, git-aware ranking. Default limit ${DEFAULT_GREP_LIMIT}.`,
+    description: `Use first for code search and edits. For declarations set definitions_only: true with just the symbol name. With hashline, hits (line:│ anchor│text) and context (line-│ anchor│text) can be edited directly. Smart case, automatic regex detection, git-aware ranking. Default limit ${DEFAULT_GREP_LIMIT}.`,
     promptSnippet: "First choice for code search, definitions and references. Reuse returned hashline anchors for edits.",
     promptGuidelines: (names) => [
       names.grep === "grep"
@@ -1328,7 +1328,7 @@ export default function fffExtension(pi: ExtensionAPI) {
 
   const findSchema = Type.Object({
     pattern: Type.String({
-      description: 'One or two fuzzy path terms, a glob like "**/package.json", or "" to list files under path.',
+      description: 'List a directory: pattern="", path="dir/". Exact filename: "**/name.ts". Otherwise 1–2 fuzzy path terms.',
     }),
     path: Type.Optional(
       Type.String({
@@ -1352,13 +1352,13 @@ export default function fffExtension(pi: ExtensionAPI) {
   });
 
   queueTool(() => toolNames.find, {
-    description: `Use first to locate files by name, directory or glob. Searches indexed paths with Git and recent-use ranking. Use "**/name.ts" for an exact filename or "src/**/*.ts" for a subtree. Pass returned paths directly to read or content search. Default limit ${DEFAULT_FIND_LIMIT}.`,
+    description: `Use first for indexed file lookup. To list a directory recursively pass an empty pattern and set path. Use "src/**/*.ts" for a subtree. Ranked by Git and recent use. Default limit ${DEFAULT_FIND_LIMIT}.`,
     promptSnippet: "First choice for finding files by name, directory or glob. Reuse paths with read or content search.",
     promptGuidelines: (names) => [
       names.find === "find"
         ? "find: use first to locate files by path or glob."
         : `${names.find}: prefer ${names.find} over find, ls or shell scans to locate files. Use ${names.grep} first for symbols, definitions and references.`,
-      `${names.find}: one or two terms match the whole path fuzzily. Use pattern: "**/index.ts" for exact filenames, or pattern: "", path: "src/" to list a directory recursively. Narrow with exclude: "test/,*.min.js".`,
+      `${names.find}: fuzzy terms match the whole path. Exact filename: "**/index.ts". List all: pattern: "", path: "src/". Narrow with exclude: "test/,*.min.js".`,
       `${names.find}: in codemode use results[].path directly with read or ${names.grep}. Outside paths are absolute. Repeat pattern with cursor for the next page. Redacted results may be text only.`,
     ],
     parameters: findSchema,
