@@ -21,6 +21,18 @@ export type AsyncFinder = {
   ) => Promise<ReturnType<FileFinderApi[K]>>;
 } & { readonly isDestroyed: boolean; readonly isBusy: boolean; destroy(): void };
 
+const SEARCH_METHODS = new Set<Method>([
+  "grep",
+  "multiGrep",
+  "fileSearch",
+  "directorySearch",
+  "glob",
+  "mixedSearch",
+]);
+const WARMUP_WAIT_MS = 2_500;
+const WARMUP_POLL_MS = 150;
+const INDEXING_ERROR = "FFF 索引仍在构建中";
+
 type Reply = { id: number; ok: boolean; value?: unknown; error?: string };
 
 export class FinderProcess {
@@ -139,11 +151,34 @@ export class FinderProcess {
             return { ok: false, error: "FFF 租约已释放或索引进程已重启，请重新搜索" };
           activeCalls++;
           try {
-            const result = await this.request({ type: "call", lease, method, args });
-            // 在途请求完成前租约可能已释放，不能把旧续页交回调用方。
-            if (finder.isDestroyed)
-              return { ok: false, error: "FFF 租约已释放，请重新搜索" };
-            return result as Result<unknown>;
+            const deadline = SEARCH_METHODS.has(method)
+              ? Date.now() + Math.min(WARMUP_WAIT_MS, Math.max(0, this.timeoutMs - WARMUP_POLL_MS))
+              : 0;
+            for (;;) {
+              const result = (await this.request({
+                type: "call",
+                lease,
+                method,
+                args,
+              })) as Result<unknown>;
+              // 在途请求完成前租约可能已释放，不能把旧续页交回调用方。
+              if (finder.isDestroyed)
+                return { ok: false, error: "FFF 租约已释放，请重新搜索" };
+              // 冷启动索引构建通常很快完成，短暂轮询等待可避免首次搜索直接失败。
+              if (
+                !result.ok &&
+                SEARCH_METHODS.has(method) &&
+                typeof result.error === "string" &&
+                result.error.includes(INDEXING_ERROR) &&
+                Date.now() < deadline
+              ) {
+                await new Promise((resolve) => setTimeout(resolve, WARMUP_POLL_MS));
+                if (finder.isDestroyed)
+                  return { ok: false, error: "FFF 租约已释放，请重新搜索" };
+                continue;
+              }
+              return result;
+            }
           } catch (error) {
             return {
               ok: false,

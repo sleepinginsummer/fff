@@ -4,13 +4,23 @@ serveFinder(
   {
     create(options) {
       let destroyed = false;
+      let warmupLeft = options.frecencyDbPath === "__warmup_2__" ? 2 : 0;
       return {
         ok: true,
         value: {
-          getScanProgress: () => ({
-            ok: true,
-            value: { isScanning: false, isWarmupComplete: true },
-          }),
+          getScanProgress: () => {
+            if (warmupLeft > 0) {
+              warmupLeft--;
+              return {
+                ok: true,
+                value: { isScanning: true, isWarmupComplete: false },
+              };
+            }
+            return {
+              ok: true,
+              value: { isScanning: false, isWarmupComplete: true },
+            };
+          },
           grep(query) {
             if (query === "crash") process.exit(23);
             if (query.startsWith("block:"))

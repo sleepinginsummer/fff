@@ -111,6 +111,20 @@ test("子进程崩溃返回工具错误，释放中的在途结果不再交回",
   expect(b.isDestroyed).toBe(true);
 });
 
+test("冷启动索引构建中短暂等待后自动重试成功", async () => {
+  const processHost = host();
+  const finder = await processHost.acquire({
+    basePath: root,
+    frecencyDbPath: "__warmup_2__",
+  });
+  try {
+    const result = await finder.grep("needle");
+    expect(result.ok).toBe(true);
+  } finally {
+    finder.destroy();
+  }
+});
+
 test("Node 宿主无其他工作时可以退出，并终止索引子进程", async () => {
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
